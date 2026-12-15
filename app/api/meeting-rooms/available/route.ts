@@ -48,7 +48,8 @@ export async function GET(request: NextRequest) {
 
     let bookingQuery = admin
       .from("meeting_room_bookings")
-      .select("*")
+      // Like web: only what availability needs, never who booked or why.
+      .select("meeting_room_id, start_time, end_time")
       .eq("property_id", propertyId)
       .eq("booking_date", date)
       .eq("status", "confirmed");

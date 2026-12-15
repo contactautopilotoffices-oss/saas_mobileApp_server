@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth";
-import { canManageProperty } from "@/lib/authorization";
+import { canManageDiesel } from "../../_lib/access";
 
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -12,39 +12,23 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     const propertyId = request.nextUrl.searchParams.get("propertyId");
     const { id } = await params;
     if (!propertyId) return NextResponse.json({ error: "Missing propertyId" }, { status: 400 });
-    if (!(await canManageProperty(auth.user.id, propertyId))) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    if (!(await canManageDiesel(auth.user.id, propertyId))) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
     const admin = createAdminClient();
     const { data: reading } = await admin
       .from("diesel_readings")
-      .select("generator_id")
+      .select("id")
       .eq("id", id)
       .eq("property_id", propertyId)
       .maybeSingle();
     if (!reading) return NextResponse.json({ error: "Reading not found" }, { status: 404 });
 
-    const { error } = await admin.from("diesel_readings").delete().eq("id", id);
-    if (error) return NextResponse.json({ error: "Failed to delete reading" }, { status: 500 });
+    const { error } = await admin.from("diesel_readings").delete().eq("id", id).eq("property_id", propertyId);
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
-    const { data: latest } = await admin
-      .from("diesel_readings")
-      .select("closing_hours, closing_diesel_level, closing_kwh")
-      .eq("generator_id", reading.generator_id)
-      .eq("property_id", propertyId)
-      .order("reading_date", { ascending: false })
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    await admin
-      .from("generators")
-      .update({
-        initial_run_hours: latest?.closing_hours ?? 0,
-        initial_diesel_level: latest?.closing_diesel_level ?? 0,
-        initial_kwh_reading: latest?.closing_kwh ?? 0,
-      })
-      .eq("id", reading.generator_id);
-
+    // Like web DELETE /api/properties/[propertyId]/diesel-readings: just delete. Carry-forward
+    // is derived on read (latest reading, else generator initial_* values), so the generator's
+    // initial setup values are left untouched.
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("[saas-mobile-server] diesel reading DELETE error:", error);

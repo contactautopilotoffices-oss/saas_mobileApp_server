@@ -119,13 +119,13 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     // Log activity
     await admin.from("ticket_activity_log").insert({
       ticket_id: ticketId,
-      performed_by: auth.user.id,
+      user_id: auth.user.id,
       action: "assigned",
       old_value: ticket.assigned_to || "unassigned",
       new_value: assigned_to,
     });
 
-    // Web app backend handles push notifications, so we do not send them here to avoid duplicates.
+    // Ticket push/in-app now come from the DB outbox (web b762d246; Settings -> Notifications -> Tickets matrix), not from this route.
     return NextResponse.json({
       success: true,
       ticket: updatedTicket,

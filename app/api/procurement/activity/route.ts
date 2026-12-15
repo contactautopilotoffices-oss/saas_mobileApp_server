@@ -24,20 +24,29 @@ export async function GET(request: NextRequest) {
 
     const admin = createAdminClient();
 
-    const { data, error } = await admin
-      .from("procurement_activity_log")
-      .select(
-        `
-        *,
-        user:users!procurement_activity_log_user_id_fkey(full_name, email),
-        material_request:material_requests!inner(property_id, ticket_id, service_description),
-        ticket:tickets!inner(ticket_number, title)
-        `
-      )
-      .eq("material_request.property_id", propertyId)
-      .neq("action", "deleted")
-      .order("created_at", { ascending: false })
-      .limit(limit);
+    // Ticket is reached through the material request, as on web (procurement_activity_log has
+    // no ticket relation of its own). The property filter is on the embed's alias.
+    const run = (withUserFk: boolean) =>
+      admin
+        .from("procurement_activity_log")
+        .select(
+          `
+          *,
+          ${withUserFk ? "user:users!procurement_activity_log_user_id_fkey(full_name, email)," : ""}
+          material_request:material_requests!inner(id, property_id, ticket_id, ticket:tickets(ticket_number, title), property:properties(name))
+          `
+        )
+        .eq("material_request.property_id", propertyId)
+        .neq("action", "deleted")
+        .order("created_at", { ascending: false })
+        .limit(limit);
+
+    let { data, error } = await run(true);
+    if (error) {
+      // Fallback for foreign key name issues, like web.
+      console.error("[saas-mobile-server] procurement activity GET error (retrying without user):", error);
+      ({ data, error } = await run(false));
+    }
 
     if (error) {
       console.error("[saas-mobile-server] procurement activity GET error:", error);

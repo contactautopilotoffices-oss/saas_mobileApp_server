@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth";
-import { canManageProperty } from "@/lib/authorization";
 import { createAnonClient } from "@/lib/supabase/client";
 
 export async function GET(request: NextRequest, context: { params: Promise<{ id: string }> }) {
@@ -19,7 +18,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
 
     const { data: membership, error } = await supabase
       .from("property_memberships")
-      .select("*, users(full_name, email, phone)")
+      .select("*, users!user_id(full_name, email, phone)")
       .eq("id", membershipId)
       .maybeSingle();
 
@@ -34,57 +33,22 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
   }
 }
 
+/**
+ * PATCH /api/property-memberships/[id]
+ * Role changes are refused: they go through POST /api/users/update-role (web has no direct
+ * membership role write). No app screen calls this route.
+ */
 export async function PATCH(request: NextRequest, context: { params: Promise<{ id: string }> }) {
-  try {
-    const auth = await getAuthenticatedUser(request);
-    if (auth.response || !auth.user || !auth.token) {
-      return auth.response ?? NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-
-    const { id: membershipId } = await context.params;
-    const body = await request.json();
-
-    if (!membershipId) {
-      return NextResponse.json({ error: "Membership id is required" }, { status: 400 });
-    }
-
-    // Get the membership to check property_id
-    const supabase = createAnonClient(auth.token);
-    const { data: existing } = await supabase
-      .from("property_memberships")
-      .select("property_id")
-      .eq("id", membershipId)
-      .maybeSingle();
-
-    if (!existing) {
-      return NextResponse.json({ error: "Membership not found" }, { status: 404 });
-    }
-
-    // Check if user can manage this property
-    const canManage = await canManageProperty(auth.user.id, existing.property_id);
-    if (!canManage) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-
-    // Update the membership
-    const { data: updated, error } = await supabase
-      .from("property_memberships")
-      .update({
-        role: body.role,
-        is_active: body.is_active,
-      })
-      .eq("id", membershipId)
-      .select()
-      .maybeSingle();
-
-    if (error) {
-      console.error("[property-memberships/[id]] PATCH error:", error);
-      return NextResponse.json({ error: "Failed to update membership" }, { status: 500 });
-    }
-
-    return NextResponse.json({ success: true, data: updated });
-  } catch (error) {
-    console.error("[property-memberships/[id]] PATCH error:", error);
-    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  const auth = await getAuthenticatedUser(request);
+  if (auth.response || !auth.user) {
+    return auth.response ?? NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  await context.params;
+  return NextResponse.json(
+    {
+      error:
+        "Not supported. Use POST /api/users/update-role for role changes and PATCH /api/property-memberships (userId, propertyId) to deactivate.",
+    },
+    { status: 400 }
+  );
 }

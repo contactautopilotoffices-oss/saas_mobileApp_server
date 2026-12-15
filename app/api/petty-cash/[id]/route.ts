@@ -1,139 +1,74 @@
-import { NextRequest, NextResponse } from "next/server";
-import { createAdminClient } from "@/lib/supabase/admin";
-import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { NextRequest, NextResponse } from 'next/server';
+import { createAdminClient } from '@/lib/supabase/admin';
+import { resolvePettyCashAccess, isPettyCashAccessError, readOrgId } from '@/lib/pettyCash/access';
+import { pcRequest, pcError, isUuid } from '@/lib/pettyCash/api';
+import { requestWalletTotals } from '@/lib/pettyCash/wallet';
+import { applyPettyCashAction } from '@/lib/pettyCash/actions';
 
 export async function GET(
   request: NextRequest,
-  context: { params: Promise<{ id: string }> }
+  { params }: { params: Promise<{ id: string }> }
 ) {
+  const access = await resolvePettyCashAccess(request, readOrgId(request));
+  if (isPettyCashAccessError(access)) return access;
+
+  const { id } = await params;
+  const admin = createAdminClient();
+
   try {
-    const auth = await getAuthenticatedUser(request);
-    if (auth.response || !auth.user) {
-      return auth.response ?? NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+    const req = await pcRequest(access, id);
+    if (!req) return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
-    const { id } = await context.params;
-    const admin = createAdminClient();
+    const [docs, activity, expenses, ledger, reconciliation] = await Promise.all([
+      admin.from('petty_cash_documents').select('*').eq('request_id', id),
+      admin
+        .from('petty_cash_activity')
+        .select('*,actor:users(full_name)')
+        .eq('request_id', id)
+        .order('created_at'),
+      admin
+        .from('petty_cash_expenses')
+        .select('*')
+        .eq('request_id', id)
+        .order('expense_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false }),
+      admin.from('petty_cash_wallet_entries').select('*').eq('request_id', id),
+      admin.from('petty_cash_settlement_status').select('*').eq('request_id', id).maybeSingle(),
+    ]);
 
-    const { data, error } = await admin
-      .from("petty_cash_requests")
-      .select(`
-        id,
-        request_no,
-        property_id,
-        organization_id,
-        requester_id,
-        amount_requested,
-        amount_approved,
-        amount_disbursed,
-        status,
-        purpose,
-        category,
-        vendor_name,
-        notes,
-        bill_url,
-        created_at,
-        updated_at,
-        requester:users!requester_id(id, full_name, email, user_photo_url),
-        approver:users!approver_id(id, full_name, email)
-      `)
-      .eq("id", id)
-      .single();
+    const error =
+      docs.error || activity.error || expenses.error || ledger.error || reconciliation.error;
+    if (error) return pcError(error);
 
-    if (error || !data) {
-      return NextResponse.json({ error: "Petty cash request not found" }, { status: 404 });
-    }
-
-    return NextResponse.json({ request: data });
-  } catch (error: any) {
-    console.error("[petty-cash/[id]] GET error:", error);
-    return NextResponse.json({ error: error.message || "Internal server error" }, { status: 500 });
+    const wallet = requestWalletTotals(ledger.data || []);
+    return NextResponse.json({
+      request: req,
+      documents: docs.data || [],
+      activity: activity.data || [],
+      expenses: expenses.data || [],
+      balance: wallet.balance,
+      wallet,
+      reconciliation: reconciliation.data,
+    });
+  } catch (error) {
+    return pcError({ message: error instanceof Error ? error.message : 'Could not load request' });
   }
 }
 
 export async function PATCH(
   request: NextRequest,
-  context: { params: Promise<{ id: string }> }
+  { params }: { params: Promise<{ id: string }> }
 ) {
-  try {
-    const auth = await getAuthenticatedUser(request);
-    if (auth.response || !auth.user) {
-      return auth.response ?? NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+  const body = await request.json().catch(() => null);
+  const access = await resolvePettyCashAccess(request, readOrgId(request, body));
+  if (isPettyCashAccessError(access)) return access;
 
-    const { id } = await context.params;
-    const body = await request.json();
-    const { action, amountApproved, remarks } = body;
-
-    if (!action || !["approve", "reject", "disburse"].includes(action)) {
-      return NextResponse.json({ error: "Valid action (approve, reject, disburse) is required" }, { status: 400 });
-    }
-
-    const admin = createAdminClient();
-
-    // Verify existing record
-    const { data: existing, error: fetchErr } = await admin
-      .from("petty_cash_requests")
-      .select("id, property_id, status, amount_requested")
-      .eq("id", id)
-      .single();
-
-    if (fetchErr || !existing) {
-      return NextResponse.json({ error: "Request not found" }, { status: 404 });
-    }
-
-    const access = await getPropertyAccess(auth.user.id, existing.property_id);
-    if (!access.authorized) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-
-    const updatePayload: any = {
-      updated_at: new Date().toISOString(),
-    };
-
-    if (action === "approve") {
-      updatePayload.status = "approved";
-      updatePayload.approver_id = auth.user.id;
-      updatePayload.amount_approved = amountApproved ? Number(amountApproved) : existing.amount_requested;
-    } else if (action === "reject") {
-      updatePayload.status = "rejected";
-      updatePayload.approver_id = auth.user.id;
-    } else if (action === "disburse") {
-      updatePayload.status = "disbursed";
-      updatePayload.amount_disbursed = amountApproved ? Number(amountApproved) : existing.amount_requested;
-    }
-
-    if (remarks) {
-      updatePayload.notes = remarks;
-    }
-
-    const { data: updated, error: updateErr } = await admin
-      .from("petty_cash_requests")
-      .update(updatePayload)
-      .eq("id", id)
-      .select(`
-        id,
-        request_no,
-        property_id,
-        amount_requested,
-        amount_approved,
-        amount_disbursed,
-        status,
-        purpose,
-        category,
-        notes,
-        created_at,
-        updated_at
-      `)
-      .single();
-
-    if (updateErr) {
-      return NextResponse.json({ error: updateErr.message }, { status: 500 });
-    }
-
-    return NextResponse.json({ success: true, request: updated });
-  } catch (error: any) {
-    console.error("[petty-cash/[id]] PATCH error:", error);
-    return NextResponse.json({ error: error.message || "Internal server error" }, { status: 500 });
+  const { id } = await params;
+  if (!isUuid(id) || !body?.action) {
+    return NextResponse.json({ error: 'Valid request and action required' }, { status: 400 });
   }
+
+  const { data, error } = await applyPettyCashAction(access, id, body.action, body);
+  return error ? pcError(error) : NextResponse.json({ request: data });
 }

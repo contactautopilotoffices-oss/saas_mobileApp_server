@@ -21,9 +21,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
-    const ext = file.name.split(".").pop() || "jpg";
-    const filename = `${id}/${Date.now()}.${ext}`;
-    const filePath = `${filename}`;
+    // Same path as web (SettingsView): one profile.jpg per user, overwritten on change
+    const ext = "jpg";
+    const filePath = `${id}/profile.jpg`;
 
     // Convert file to buffer
     const arrayBuffer = await file.arrayBuffer();
@@ -35,7 +35,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       .from("user-photos")
       .upload(filePath, buffer, {
         upsert: true,
-        contentType: file.type || `image/${ext}`,
+        contentType: file.type || `image/jpeg`,
       });
 
     if (uploadError) {
@@ -45,7 +45,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
 
     // Get public URL
     const { data: urlData } = supabase.storage.from("user-photos").getPublicUrl(filePath);
-    const publicUrl = urlData.publicUrl;
+    // The file name never changes, so add a version: image caches (expo-image disk cache,
+    // browsers) would otherwise keep showing the old photo at the same URL.
+    const publicUrl = `${urlData.publicUrl}?v=${Date.now()}`;
 
     // Update user profile with photo URL
     const { data: updatedUsers, error: updateError } = await supabase

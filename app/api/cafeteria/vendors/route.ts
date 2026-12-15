@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { resolveVendorScope } from "../_shared";
 
 export async function GET(request: NextRequest) {
   try {
@@ -22,13 +23,21 @@ export async function GET(request: NextRequest) {
     }
 
     const admin = createAdminClient();
-    const { data: vendors, error } = await admin
+
+    // Vendor / food_vendor users only see the vendor rows linked to themselves.
+    const allowedVendorIds = await resolveVendorScope(admin, access.role, auth.user.id, propertyId);
+    if (allowedVendorIds && allowedVendorIds.length === 0) {
+      return NextResponse.json({ success: true, vendors: [] });
+    }
+
+    // Web lists every vendor of the property (any status), by shop name.
+    let query = admin
       .from("vendors")
       .select("id, property_id, organization_id, shop_name, vendor_name, commission_rate, status, created_at, user_id")
-      .eq("property_id", propertyId)
-      .eq("status", "active")
+      .eq("property_id", propertyId);
+    if (allowedVendorIds) query = query.in("id", allowedVendorIds);
 
-      .order("created_at", { ascending: false });
+    const { data: vendors, error } = await query.order("shop_name", { ascending: true });
 
     if (error) {
       console.error("[saas-mobile-server] cafeteria vendors GET error:", error);

@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 
+// Fixed redirect, like web (which always uses its own /api/auth/callback?next=/reset-password).
+// A client-supplied redirectTo is ignored so the reset link can never point at another host.
+// Override per environment with MOBILE_PASSWORD_RESET_REDIRECT_URL (it must also be in the
+// Supabase Auth redirect allow-list).
+const RESET_REDIRECT_URL = process.env.MOBILE_PASSWORD_RESET_REDIRECT_URL || "autopilot://reset-password";
+
 export async function POST(req: NextRequest) {
   try {
-    const { email, redirectTo } = await req.json();
+    const { email } = await req.json();
 
     if (!email) {
       return NextResponse.json({ error: "Email is required" }, { status: 400 });
@@ -12,7 +18,7 @@ export async function POST(req: NextRequest) {
     const admin = createAdminClient();
 
     const { error } = await admin.auth.resetPasswordForEmail(email, {
-      redirectTo: redirectTo || "autopilot://reset-password",
+      redirectTo: RESET_REDIRECT_URL,
     });
 
     if (error) {

@@ -96,7 +96,18 @@ export interface NotificationPayload {
   ticketId?: string;
   bookingId?: string;
   priority?: 'LOW' | 'NORMAL' | 'HIGH' | 'CRITICAL';
+  /**
+   * Live ticket alerts: "assigned to you" rings full screen. Phones whose app build can draw the ringing alert
+   * itself register their token with browser 'fcm-android-ring…'; those get a data-only, high-priority message
+   * so the app's background handler shows the alert. Every other token gets the normal notification as before.
+   */
+  ring?: boolean;
+  /** Extra string fields for the app (ticket title, place, SLA…), merged into FCM data. */
+  extraData?: Record<string, string>;
 }
+
+/** Token registered by an app build that supports the ringing alert. */
+export const isRingCapable = (browser?: string | null) => String(browser ?? '').startsWith('fcm-android-ring');
 
 export interface SendResult {
   success: boolean;
@@ -171,7 +182,7 @@ export async function sendPushNotification(payload: NotificationPayload): Promis
     // Get active push tokens for target users
     const { data: tokens } = await supabase
       .from('push_tokens')
-      .select('user_id, token, is_active')
+      .select('user_id, token, is_active, browser')
       .in('user_id', targetUserIds)
       .eq('is_active', true);
 
@@ -194,20 +205,30 @@ export async function sendPushNotification(payload: NotificationPayload): Promis
       const notification = notifications?.find(n => n.user_id === tokenRecord.user_id) || notifications?.[0];
       if (!notification || !tokenRecord.token) continue;
 
-      const message: admin.messaging.Message = {
+      const baseData: Record<string, string> = {
+        notificationId: notification.id,
+        type: payload.type,
+        deepLink: payload.deepLink || '',
+        ticketId: payload.ticketId || '',
+        bookingId: payload.bookingId || '',
+        propertyId: payload.propertyId || '',
+        ...(payload.extraData ?? {}),
+      };
+
+      const message: admin.messaging.Message = payload.ring && isRingCapable((tokenRecord as any).browser)
+        ? {
+            // Data-only + high priority: wakes the app's background handler, which rings full screen.
+            token: tokenRecord.token,
+            data: { ...baseData, ring: '1', title: payload.title, body: payload.message },
+            android: { priority: 'high', ttl: 10 * 60 * 1000 },
+          }
+        : {
         token: tokenRecord.token,
         notification: {
           title: payload.title,
           body: payload.message,
         },
-        data: {
-          notificationId: notification.id,
-          type: payload.type,
-          deepLink: payload.deepLink || '',
-          ticketId: payload.ticketId || '',
-          bookingId: payload.bookingId || '',
-          propertyId: payload.propertyId || '',
-        },
+        data: baseData,
         android: {
           priority: fcmPriority,
           notification: {
@@ -456,7 +477,7 @@ export async function notifyMaterialRequestCreated(
     type: NOTIFICATION_TYPES.MATERIAL_REQUEST_CREATED,
     title: 'Material Request Pending',
     message: `${requestedBy} has requested: ${itemName}`,
-    deepLink: `/property/${propertyId}/stock/${requestId}`,
+    deepLink: `/procurement?tab=orders`, // same as web material-request notifications
     priority: 'NORMAL',
   });
 }
@@ -476,7 +497,7 @@ export async function notifyMaterialRequestApproved(
     type: NOTIFICATION_TYPES.MATERIAL_REQUEST_APPROVED,
     title: 'Request Approved',
     message: `Your request for ${itemName} has been approved`,
-    deepLink: `/property/${propertyId}/stock/${requestId}`,
+    deepLink: `/procurement?tab=orders`, // same as web material-request notifications
     priority: 'NORMAL',
   });
 }

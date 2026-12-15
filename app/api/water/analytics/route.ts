@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getCache, setCache, CACHE_TTL } from "@/lib/cache";
+import { istToday, addDays } from "../_shared";
 
 export async function GET(request: NextRequest) {
   try {
@@ -22,7 +23,9 @@ export async function GET(request: NextRequest) {
     const access = await getPropertyAccess(auth.user.id, propertyId);
     if (!access.authorized) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    const cacheKey = `water:analytics:${propertyId}:${dateFrom ?? 'none'}:${dateTo ?? 'none'}`;
+    // Includes the IST day so a cached payload never outlives its "today"/"month".
+    // Every water write invalidates water:analytics:<propertyId>:* (see ../_shared).
+    const cacheKey = `water:analytics:${propertyId}:${istToday()}:${dateFrom ?? 'none'}:${dateTo ?? 'none'}`;
     const cachedData = await getCache(cacheKey);
     if (cachedData) {
       return NextResponse.json({ success: true, data: cachedData, source: "cache" });
@@ -39,11 +42,12 @@ export async function GET(request: NextRequest) {
 
     const sourceIds = (sources ?? []).map((s) => s.id);
 
-    const todayStart = new Date().toISOString().split('T')[0];
-    const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
-    const prevMonthStart = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1).toISOString().split('T')[0];
-    const prevMonthEnd = new Date(new Date().getFullYear(), new Date().getMonth(), 0).toISOString().split('T')[0];
-    const trendStart = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    // Day / month boundaries are IST calendar dates, not server-local time.
+    const todayStart = istToday();
+    const monthStart = `${todayStart.slice(0, 7)}-01`;
+    const prevMonthEnd = addDays(monthStart, -1);
+    const prevMonthStart = `${prevMonthEnd.slice(0, 7)}-01`;
+    const trendStart = addDays(todayStart, -30);
 
     const baseQuery = () =>
       admin

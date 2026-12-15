@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth";
 import { canManageProperty } from "@/lib/authorization";
+import { sanitizeStepParams } from "../../_lib";
 
 async function getTemplatePropertyId(id: string) {
   const admin = createAdminClient();
@@ -27,13 +28,25 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     for (const key of ["title", "description", "category", "frequency", "assigned_to", "is_running", "is_active", "start_time", "end_time"]) {
       if (key in body) updates[key] = body[key];
     }
+    // Same as web: resuming the schedule records when it went live, so missed slots
+    // during a pause are not counted
+    if (body.is_running === true) updates.started_at = new Date().toISOString();
     const { error } = await admin.from("sop_templates").update(updates).eq("id", id);
     if (error) return NextResponse.json({ error: "Failed to update template" }, { status: 500 });
 
     if (Array.isArray(body.items)) {
-      await admin.from("sop_checklist_items").delete().eq("template_id", id);
-      if (body.items.length > 0) {
-        const rows = body.items.map((item: any) => ({
+      // Same approach as the web PUT route: update kept items in place so their ids (and the
+      // completion records that reference them) survive, insert new ones, delete only removed ones.
+      // Only the fields mobile edits are written, so web-only fields (reference photos, CAD area)
+      // set on web are left untouched. Step checkpoints (parameters) are written when sent,
+      // sanitized like web PUT sop/templates/[templateId].
+      const { data: existingItems } = await admin.from("sop_checklist_items").select("id").eq("template_id", id);
+      const existingIds = new Set((existingItems || []).map((i: any) => i.id));
+      const submittedIds = new Set(body.items.map((i: any) => i.id).filter(Boolean));
+
+      const toInsert: Record<string, any>[] = [];
+      for (const item of body.items) {
+        const itemData: Record<string, any> = {
           template_id: id,
           title: item.title,
           description: item.description ?? null,
@@ -44,9 +57,25 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           order_index: item.order_index ?? 0,
           start_time: item.start_time ?? null,
           end_time: item.end_time ?? null,
-        }));
-        const { error: itemsError } = await admin.from("sop_checklist_items").insert(rows);
+        };
+        if (item.parameters !== undefined) itemData.parameters = sanitizeStepParams(item.parameters);
+        if (item.id && existingIds.has(item.id)) {
+          const { error: updateError } = await admin.from("sop_checklist_items").update(itemData).eq("id", item.id);
+          if (updateError) console.error(`[saas-mobile-server] checklist item ${item.id} update error:`, updateError);
+        } else {
+          toInsert.push(itemData);
+        }
+      }
+
+      if (toInsert.length > 0) {
+        const { error: itemsError } = await admin.from("sop_checklist_items").insert(toInsert);
         if (itemsError) return NextResponse.json({ error: "Failed to update checklist items" }, { status: 500 });
+      }
+
+      const toDeleteIds = Array.from(existingIds).filter((itemId) => !submittedIds.has(itemId));
+      if (toDeleteIds.length > 0) {
+        const { error: delErr } = await admin.from("sop_checklist_items").delete().in("id", toDeleteIds);
+        if (delErr) console.warn("[saas-mobile-server] could not delete removed checklist items:", delErr.message);
       }
     }
 

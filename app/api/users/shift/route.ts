@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getAuthenticatedUser } from "@/lib/auth";
+import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 
 export async function POST(request: NextRequest) {
   try {
@@ -14,6 +14,12 @@ export async function POST(request: NextRequest) {
 
     if (!propertyId || typeof isCheckedIn !== "boolean") {
       return NextResponse.json({ error: "Missing required fields: propertyId, isCheckedIn" }, { status: 400 });
+    }
+
+    // Audit 2026-11-22: only for a property the caller belongs to (it wrote resolver_stats for any propertyId).
+    const access = await getPropertyAccess(auth.user.id, propertyId);
+    if (!access.authorized) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
     const admin = createAdminClient();

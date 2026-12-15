@@ -22,7 +22,12 @@ export async function GET(request: NextRequest) {
     }
 
     const { searchParams } = new URL(request.url);
-    const userId = searchParams.get('userId') || auth.user.id;
+    // Only the caller's own notifications; a different userId is refused (it used to be trusted).
+    const requestedUserId = searchParams.get('userId');
+    if (requestedUserId && requestedUserId !== auth.user.id) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+    const userId = auth.user.id;
     const propertyId = searchParams.get('propertyId');
     const limit = parseInt(searchParams.get('limit') || '20', 10);
     const offset = parseInt(searchParams.get('offset') || '0', 10);

@@ -24,7 +24,7 @@ export async function GET(request: NextRequest) {
     }
 
     const access = await getPropertyAccess(auth.user.id, propertyId);
-    if (!access) {
+    if (!access.authorized) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -66,7 +66,7 @@ export async function GET(request: NextRequest) {
       .from("tickets")
       .select(`
         id, title, description, category, category_id, skill_group_code, status, priority,
-        floor_number, location, created_at, resolved_at, raised_by, assigned_to,
+        floor_number, location, created_at, updated_at, resolved_at, raised_by, assigned_to,
         photo_before_url, photo_after_url, ticket_number, internal,
         issue_category:category_id(id, name, code),
         raiser:users!raised_by(id, full_name, email),
@@ -113,7 +113,9 @@ export async function GET(request: NextRequest) {
       const categoryName = ticket.issue_category?.name || ticket.category || (ticket.skill_group_code ? ticket.skill_group_code.replace(/_/g, " ") : null) || "Other";
       const key = categoryName.trim();
       if (!categoryStats[key]) categoryStats[key] = { open: 0, closed: 0 };
-      if (ticket.status === "resolved" || ticket.status === "closed") categoryStats[key].closed++;
+      // Web a7551437 (saas_one app/api/reports/requests-report/route.ts): `pending_validation` is closed from our side
+      // (work done, only waiting for the tenant's sign-off), so it belongs with closed, matching the KPI tiles above.
+      if (["resolved", "closed", "pending_validation"].includes(ticket.status)) categoryStats[key].closed++;
       else categoryStats[key].open++;
     });
 
@@ -130,7 +132,7 @@ export async function GET(request: NextRequest) {
        const { data } = await admin.from("ticket_activity_log")
           .select("ticket_id, action, new_value, old_value, created_at")
           .in("ticket_id", ticketIds)
-          .or("action.eq.photo_before_uploaded,action.eq.video_before_uploaded,action.eq.photo_after_uploaded,action.eq.video_after_uploaded,action.eq.photo_upload,action.eq.video_upload");
+          .or("action.eq.photo_before_uploaded,action.eq.video_before_uploaded,action.eq.photo_after_uploaded,action.eq.video_after_uploaded,action.eq.photo_upload,action.eq.video_upload,action.eq.status_changed");
        activityLogs = data || [];
     }
 
@@ -140,7 +142,12 @@ export async function GET(request: NextRequest) {
       const afterLog = logs.find(l => l.action === "photo_after_uploaded" || l.action === "video_after_uploaded" || (l.action === "photo_upload" && (l.new_value as string)?.includes("after")) || (l.action === "video_upload" && (l.new_value as string)?.includes("after")));
 
       const reportedDate = beforeLog?.old_value || beforeLog?.created_at || ticket.created_at;
-      const closedDate = afterLog?.old_value || afterLog?.created_at || ticket.resolved_at;
+      // Same fallbacks as web: after-photo time, then the status change to done, then resolved_at,
+      // then updated_at for tickets already in a done state
+      const doneStatuses = ["pending_validation", "resolved", "closed", "completed"];
+      const statusLog = logs.find(l => l.action === "status_changed" && doneStatuses.includes(l.new_value as string));
+      const closedDate = afterLog?.old_value || afterLog?.created_at || statusLog?.created_at || ticket.resolved_at ||
+        (doneStatuses.includes(ticket.status) ? (ticket as any).updated_at : null);
 
       return {
         id: ticket.id,

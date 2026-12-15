@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth";
 import { canManageProperty } from "@/lib/authorization";
+import { sanitizeStepParams } from "../_lib";
 
 export async function POST(request: NextRequest) {
   try {
@@ -48,6 +49,8 @@ export async function POST(request: NextRequest) {
         order_index: item.order_index ?? 0,
         start_time: item.start_time ?? null,
         end_time: item.end_time ?? null,
+        // Step checkpoints, same sanitizing as web
+        parameters: sanitizeStepParams(item.parameters),
       }));
       const { error: itemsError } = await admin.from("sop_checklist_items").insert(rows);
       if (itemsError) return NextResponse.json({ error: "Failed to create checklist items" }, { status: 500 });

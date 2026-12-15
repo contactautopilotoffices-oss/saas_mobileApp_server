@@ -31,7 +31,7 @@ export async function GET(request: NextRequest) {
 
     if (propertyId) {
       const access = await getPropertyAccess(auth.user.id, propertyId);
-      if (!access) {
+      if (!access.authorized) {
         return NextResponse.json({ error: "Forbidden" }, { status: 403 });
       }
     } else if (orgId) {

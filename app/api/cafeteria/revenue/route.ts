@@ -2,10 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 import { canManageProperty } from "@/lib/authorization";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { applyCycleRevenueDelta, istMonthStart, istToday, resolveVendorScope } from "../_shared";
 
 function getNextMonth(month: string): string {
   const [year, m] = month.split("-").map(Number);
-  const date = new Date(year, m, 1);
+  // UTC so the boundary does not slip a day on an IST (UTC+5:30) host.
+  const date = new Date(Date.UTC(year, m, 1));
   return date.toISOString().split("T")[0];
 }
 
@@ -35,18 +37,10 @@ export async function GET(request: NextRequest) {
 
     const admin = createAdminClient();
 
-    // Vendor isolation: vendor users can only see their own vendor's revenue
-    let allowedVendorIds: string[] | null = null;
-    if (access.role === "vendor") {
-      const { data: userVendors } = await admin
-        .from("vendors")
-        .select("id")
-        .eq("property_id", propertyId)
-        .eq("user_id", auth.user.id);
-      allowedVendorIds = (userVendors ?? []).map((v) => v.id);
-      if (allowedVendorIds.length === 0) {
-        return NextResponse.json({ success: true, revenues: [] });
-      }
+    // Vendor isolation: vendor / food_vendor users only see their own vendor's revenue
+    const allowedVendorIds = await resolveVendorScope(admin, access.role, auth.user.id, propertyId);
+    if (allowedVendorIds && allowedVendorIds.length === 0) {
+      return NextResponse.json({ success: true, revenues: [] });
     }
 
     // Build base query
@@ -56,7 +50,7 @@ export async function GET(request: NextRequest) {
       .eq("property_id", propertyId);
 
     if (allowedVendorIds) {
-      query = query.in("vendor_id", allowedVendorIds);
+      query = query.in("vendor_id", vendorId && allowedVendorIds.includes(vendorId) ? [vendorId] : allowedVendorIds);
     } else if (vendorId) {
       query = query.eq("vendor_id", vendorId);
     }
@@ -64,11 +58,9 @@ export async function GET(request: NextRequest) {
     if (month) {
       query = query.gte("revenue_date", `${month}-01`).lt("revenue_date", getNextMonth(month));
     } else if (period === "today") {
-      const today = new Date().toISOString().split("T")[0];
-      query = query.eq("revenue_date", today);
+      query = query.eq("revenue_date", istToday());
     } else if (period === "month") {
-      const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split("T")[0];
-      query = query.gte("revenue_date", monthStart);
+      query = query.gte("revenue_date", istMonthStart());
     }
 
     if (fromDate) query = query.gte("revenue_date", fromDate);
@@ -103,6 +95,10 @@ export async function POST(request: NextRequest) {
     if (!property_id || !vendor_id || !revenue_date || revenue_amount === undefined) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
+    const amount = Number(revenue_amount);
+    if (!Number.isFinite(amount) || amount < 0) {
+      return NextResponse.json({ error: "Invalid revenue_amount" }, { status: 400 });
+    }
 
     // Vendors can only submit for themselves; admins can submit for any vendor in the property
     const access = await getPropertyAccess(auth.user.id, property_id);
@@ -113,43 +109,50 @@ export async function POST(request: NextRequest) {
     const isAdmin = await canManageProperty(auth.user.id, property_id);
     const admin = createAdminClient();
 
-    if (!isAdmin) {
-      // Verify this vendor row belongs to the current user
-      const { data: vendor } = await admin
-        .from("vendors")
-        .select("user_id")
-        .eq("id", vendor_id)
-        .single();
-
-      if (!vendor || vendor.user_id !== auth.user.id) {
-        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-      }
-    }
-
-    // Upsert by vendor_id + revenue_date
-    const { data: existing } = await admin
-      .from("vendor_daily_revenue")
-      .select("id")
-      .eq("vendor_id", vendor_id)
-      .eq("revenue_date", revenue_date)
+    const { data: vendor } = await admin
+      .from("vendors")
+      .select("user_id, property_id")
+      .eq("id", vendor_id)
       .maybeSingle();
 
+    // The vendor must belong to the property the caller was authorised for.
+    if (!vendor || vendor.property_id !== property_id) {
+      return NextResponse.json({ error: "Vendor not found" }, { status: 404 });
+    }
+    // Non-admins can only submit for the vendor row linked to themselves.
+    if (!isAdmin && vendor.user_id !== auth.user.id) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
+    // Upsert by vendor_id + entry_date — entry_date carries the unique constraint (same as web vendor-revenue POST)
+    const { data: existing } = await admin
+      .from("vendor_daily_revenue")
+      .select("id, revenue_amount")
+      .eq("vendor_id", vendor_id)
+      .eq("entry_date", revenue_date)
+      .maybeSingle();
+
+    // Web adds (new - old) to the running cycle total.
+    const previousAmount = existing?.id ? Number(existing.revenue_amount) || 0 : 0;
+
+    const { data: propData } = await admin.from("properties").select("organization_id").eq("id", property_id).maybeSingle();
+
     const payload = {
+      organization_id: propData?.organization_id ?? null,
       property_id,
       vendor_id,
       revenue_date,
-      revenue_amount: Number(revenue_amount),
-      updated_by: auth.user.id,
-      created_by: auth.user.id,
+      entry_date: revenue_date,
+      revenue_amount: amount,
     };
 
     let result;
     if (existing?.id) {
       const { data, error } = await admin
         .from("vendor_daily_revenue")
-        .update(payload)
+        .update({ revenue_amount: payload.revenue_amount, revenue_date, updated_at: new Date().toISOString() })
         .eq("id", existing.id)
-        .select("*, vendor:vendors(id, name, commission_rate)")
+        .select("*, vendor:vendors(id, shop_name, commission_rate)")
         .single();
 
       if (error) {
@@ -161,7 +164,7 @@ export async function POST(request: NextRequest) {
       const { data, error } = await admin
         .from("vendor_daily_revenue")
         .insert(payload)
-        .select("*, vendor:vendors(id, name, commission_rate)")
+        .select("*, vendor:vendors(id, shop_name, commission_rate)")
         .single();
 
       if (error) {
@@ -171,35 +174,8 @@ export async function POST(request: NextRequest) {
       result = data;
     }
 
-    // Update active commission cycle if one exists
-    const { data: activeCycle } = await admin
-      .from("commission_cycles")
-      .select("id, cycle_start, cycle_end, commission_rate")
-      .eq("vendor_id", vendor_id)
-      .eq("status", "in_progress")
-      .maybeSingle();
-
-    if (activeCycle && revenue_date >= activeCycle.cycle_start && revenue_date <= activeCycle.cycle_end) {
-      const { data: cycleRevenues } = await admin
-        .from("vendor_daily_revenue")
-        .select("revenue_amount")
-        .eq("vendor_id", vendor_id)
-        .gte("revenue_date", activeCycle.cycle_start)
-        .lte("revenue_date", activeCycle.cycle_end);
-
-      const totalRevenue = (cycleRevenues ?? []).reduce((sum, r) => sum + (r.revenue_amount || 0), 0);
-      const commissionRate = activeCycle.commission_rate || 0;
-      const commissionDue = Math.round(totalRevenue * (commissionRate / 100) * 100) / 100;
-
-      await admin
-        .from("commission_cycles")
-        .update({
-          total_revenue: totalRevenue,
-          commission_due: commissionDue,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", activeCycle.id);
-    }
+    // Update the in_progress commission cycle by the delta (web behaviour).
+    await applyCycleRevenueDelta(admin, vendor_id, amount - previousAmount);
 
     return NextResponse.json({ success: true, revenue: result }, { status: 201 });
   } catch (error) {

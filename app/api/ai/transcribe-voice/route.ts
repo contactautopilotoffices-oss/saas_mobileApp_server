@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { fetchWithKeys, hasProviderKey } from '@/lib/llm/providerKeys';
 
 const GROQ_TRANSCRIBE_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 
@@ -13,22 +14,24 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing file' }, { status: 400 });
     }
 
-    const apiKey = process.env.GROQ_API_KEY;
-    if (!apiKey) {
+    // Owner 2026-11-15 (web c9b88976): the shared Groq keys GROQ_API_KEY → _2 → _3, in turn (lib/llm/providerKeys.ts).
+    if (!hasProviderKey('groq')) {
       return NextResponse.json({ error: 'GROQ_API_KEY not configured' }, { status: 500 });
     }
 
-    const groqFormData = new FormData();
-    groqFormData.append('file', file);
-    groqFormData.append('model', model as string);
-    groqFormData.append('language', language as string);
-
-    const res = await fetch(GROQ_TRANSCRIBE_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: groqFormData,
+    // A fresh form per attempt, so a body is never reused when the next key is tried.
+    const res = await fetchWithKeys('groq', GROQ_TRANSCRIBE_URL, (key) => {
+      const groqFormData = new FormData();
+      groqFormData.append('file', file);
+      groqFormData.append('model', model as string);
+      groqFormData.append('language', language as string);
+      return {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+        },
+        body: groqFormData,
+      };
     });
 
     if (!res.ok) {

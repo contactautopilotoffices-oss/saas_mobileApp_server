@@ -91,3 +91,56 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }
+
+/**
+ * POST /api/auth/profile
+ * Ensure the caller's own users row exists after sign-in/sign-up, mirroring the
+ * profile upsert in web GET /api/auth/callback. The row id and every value come
+ * from the verified auth user, never from the request body, so a caller can only
+ * write their own row.
+ */
+export async function POST(request: NextRequest) {
+  try {
+    const auth = await getAuthenticatedUser(request);
+    if (auth.response || !auth.user) {
+      return auth.response ?? NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const admin = createAdminClient();
+    const { data: authData, error: authError } = await admin.auth.admin.getUserById(auth.user.id);
+    if (authError || !authData?.user) {
+      return NextResponse.json({ error: "Auth user not found" }, { status: 404 });
+    }
+
+    const authUser = authData.user;
+    const meta = (authUser.user_metadata ?? {}) as Record<string, any>;
+
+    const profile: Record<string, unknown> = {
+      id: authUser.id,
+      full_name: meta.full_name || authUser.email?.split("@")[0] || "User",
+      email: authUser.email ?? "",
+      metadata: meta,
+    };
+    // Only set phone/photo when the auth user has one, so a later sign-in never clears a
+    // phone entered during onboarding or a photo the user uploaded.
+    const phone = authUser.phone || meta.phone;
+    if (phone) profile.phone = phone;
+    if (meta.avatar_url) profile.user_photo_url = meta.avatar_url;
+
+    const { data, error } = await admin
+      .from("users")
+      .upsert(profile, { onConflict: "id" })
+      .select("is_master_admin, onboarding_completed")
+      .single();
+
+    if (error) {
+      console.error("[auth/profile] upsert error:", error);
+      return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({ success: true, data });
+  } catch (error) {
+    console.error("[auth/profile] POST error:", error);
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  }
+}

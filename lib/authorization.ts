@@ -1,35 +1,11 @@
 import { createAdminClient } from "@/lib/supabase/admin";
+import { getPropertyOrgId, isTicketStaff, loadTicketCaller } from "@/lib/ticketing/staffAccess";
 
 const ORG_ADMIN_ROLES = new Set(["org_super_admin", "org_admin", "admin", "owner"]);
 const PROPERTY_ADMIN_ROLES = new Set(["property_admin"]);
-const CREDIT_ADMIN_ROLES = new Set(["property_admin", "staff", "security", "org_admin", "org_super_admin", "owner"]);
+const CREDIT_ADMIN_ROLES = new Set(["property_admin", "staff", "org_admin"]);
 const MST_ROLES = new Set(["mst", "master_admin", "super_admin"]);
 const PROPERTY_MANAGER_ROLES = new Set(["property_admin", "admin", "manager", "property_manager", "facility_manager", "spoc", "administrator"]);
-const STOCK_MANAGE_ROLES = new Set([
-  "property_admin",
-  "admin",
-  "manager",
-  "property_manager",
-  "facility_manager",
-  "spoc",
-  "administrator",
-  "staff",
-  "soft_service_manager",
-  "soft_service_supervisor",
-  "soft_service_staff",
-  "technician",
-  "procurement",
-  "security",
-  "vendor",
-  "food_vendor",
-  "maintenance_vendor",
-  "mst",
-  "master_admin",
-  "super_admin",
-  "org_admin",
-  "org_super_admin",
-  "owner"
-]);
 
 export async function getUserProfile(userId: string) {
   const admin = createAdminClient();
@@ -103,45 +79,73 @@ export async function canManageProperty(userId: string, propertyId: string) {
   return false;
 }
 
+// Same role lists as web app/api/meeting-room-credits/route.ts (isAdmin): property level, then org level.
+const CREDIT_ADMIN_ORG_ROLES = new Set(["org_super_admin", "org_admin"]);
+
 export async function canManageMeetingRoomCredits(userId: string, propertyId: string) {
   const profile = await getUserProfile(userId);
   if (profile?.is_master_admin) return true;
 
   const propertyRole = await getPropertyRole(userId, propertyId);
-  if (propertyRole) {
-    const norm = propertyRole.toLowerCase();
-    if (MST_ROLES.has(norm)) return true;
-    if (CREDIT_ADMIN_ROLES.has(norm)) return true;
-  }
+  if (propertyRole && CREDIT_ADMIN_ROLES.has(propertyRole.toLowerCase())) return true;
 
   const organizationId = await getPropertyOrganizationId(propertyId);
   if (organizationId) {
     const orgRole = await getOrganizationRole(userId, organizationId);
-    if (orgRole) {
-      const normOrg = orgRole.toLowerCase();
-      if (ORG_ADMIN_ROLES.has(normOrg)) return true;
-    }
+    if (orgRole && CREDIT_ADMIN_ORG_ROLES.has(orgRole.toLowerCase())) return true;
   }
 
   return false;
 }
 
+/**
+ * Web guardProperty (no allowExternal) / canUseProperty: master admin, or an internal
+ * (not tenant / vendor / client) member of the property or of its organisation.
+ * saas_one backend/lib/auth/callerAccess.ts:14-17 (EXTERNAL_ROLES), 147-163 (guardProperty),
+ * 182-186 (canUseProperty). Reuses the existing port in lib/ticketing/staffAccess.ts.
+ */
+export async function isInternalPropertyMember(userId: string, propertyId: string): Promise<boolean> {
+  if (!propertyId) return false;
+  try {
+    const [caller, orgId] = await Promise.all([loadTicketCaller(userId), getPropertyOrgId(propertyId)]);
+    return isTicketStaff(caller, propertyId, orgId);
+  } catch (error) {
+    console.error("[authorization] isInternalPropertyMember lookup failed:", error);
+    return false;
+  }
+}
+
+/**
+ * Stock writes (movements, items, current recount, bulk import). Web stock routes under
+ * saas_one app/api/properties/[propertyId]/stock/** use guardProperty, not a role list,
+ * so any internal property / org member may write; tenants, vendors and clients may not.
+ */
 export async function canManageStock(userId: string, propertyId: string): Promise<boolean> {
+  return isInternalPropertyMember(userId, propertyId);
+}
+
+/**
+ * Write gate for property-member data (e.g. water sources, tariffs, readings).
+ *
+ * Mirrors the web app, whose RLS lets any ACTIVE property member write this data
+ * (staff, security, soft_service_manager, ... not just managers). Master admins and
+ * org-level admin / MST roles keep the access they already have via
+ * canManageProperty, so this is a strict superset of that check for members only.
+ */
+export async function canWritePropertyMemberData(userId: string, propertyId: string): Promise<boolean> {
+  if (!propertyId) return false;
   const profile = await getUserProfile(userId);
   if (profile?.is_master_admin) return true;
 
   const propertyRole = await getPropertyRole(userId, propertyId);
-  if (propertyRole) {
-    const norm = propertyRole.toLowerCase();
-    if (STOCK_MANAGE_ROLES.has(norm) || MST_ROLES.has(norm)) return true;
-  }
+  if (propertyRole) return true;
 
   const organizationId = await getPropertyOrganizationId(propertyId);
   if (organizationId) {
     const orgRole = await getOrganizationRole(userId, organizationId);
     if (orgRole) {
       const normOrg = orgRole.toLowerCase();
-      if (ORG_ADMIN_ROLES.has(normOrg) || MST_ROLES.has(normOrg) || STOCK_MANAGE_ROLES.has(normOrg)) return true;
+      if (ORG_ADMIN_ROLES.has(normOrg) || MST_ROLES.has(normOrg)) return true;
     }
   }
 

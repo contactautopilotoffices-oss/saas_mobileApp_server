@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { istMonthStart, istToday, resolveVendorScope } from "../_shared";
 
 export async function GET(request: NextRequest) {
   try {
@@ -25,36 +26,32 @@ export async function GET(request: NextRequest) {
 
     const admin = createAdminClient();
 
-    // Vendor isolation: vendor users can only see their own vendor's analytics
-    let allowedVendorIds: string[] | null = null;
-    if (access.role === "vendor") {
-      const { data: userVendors } = await admin
-        .from("vendors")
-        .select("id")
-        .eq("property_id", propertyId)
-        .eq("user_id", auth.user.id);
-      allowedVendorIds = (userVendors ?? []).map((v) => v.id);
-      if (allowedVendorIds.length === 0) {
-        return NextResponse.json({
-          success: true,
-          property_id: propertyId,
-          date_from: dateFrom || new Date().toISOString().split("T")[0],
-          date_to: dateTo || new Date().toISOString().split("T")[0],
-          total_revenue: 0,
-          total_commission: 0,
-          active_vendors: 0,
-          trend: [],
-          vendor_breakdown: [],
-        });
-      }
+    // Default date range: current IST month up to today
+    const fromDate = dateFrom || istMonthStart();
+    const toDate = dateTo || istToday();
+
+    // Vendor isolation: vendor / food_vendor users only see their own vendor's analytics
+    const allowedVendorIds = await resolveVendorScope(admin, access.role, auth.user.id, propertyId);
+    if (allowedVendorIds && allowedVendorIds.length === 0) {
+      return NextResponse.json({
+        success: true,
+        property_id: propertyId,
+        date_from: fromDate,
+        date_to: toDate,
+        total_revenue: 0,
+        total_commission: 0,
+        total_vendors: 0,
+        active_vendors: 0,
+        trend: [],
+        vendor_breakdown: [],
+      });
     }
 
-    // Food vendors
+    // All vendors of the property (web includes every status)
     let vendorQuery = admin
       .from("vendors")
-      .select("id, shop_name, commission_rate")
-      .eq("property_id", propertyId)
-      .eq("status", "active");
+      .select("id, shop_name, commission_rate, status")
+      .eq("property_id", propertyId);
 
     if (allowedVendorIds) {
       vendorQuery = vendorQuery.in("id", allowedVendorIds);
@@ -71,13 +68,6 @@ export async function GET(request: NextRequest) {
 
     const vendorIds = (vendors ?? []).map((v) => v.id);
 
-    // Default date range: current month
-    const now = new Date();
-    const defaultFrom = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split("T")[0];
-    const defaultTo = now.toISOString().split("T")[0];
-    const fromDate = dateFrom || defaultFrom;
-    const toDate = dateTo || defaultTo;
-
     // Daily revenue in range
     let revenueQuery = admin
       .from("vendor_daily_revenue")
@@ -86,8 +76,8 @@ export async function GET(request: NextRequest) {
       .gte("revenue_date", fromDate)
       .lte("revenue_date", toDate);
 
-    if (vendorIds.length > 0) {
-      revenueQuery = revenueQuery.in("vendor_id", vendorIds);
+    if (allowedVendorIds) {
+      revenueQuery = revenueQuery.in("vendor_id", vendorIds.length > 0 ? vendorIds : ["00000000-0000-0000-0000-000000000000"]);
     }
 
     revenueQuery = revenueQuery.order("revenue_date", { ascending: true });
@@ -143,7 +133,8 @@ export async function GET(request: NextRequest) {
       date_to: toDate,
       total_revenue: totalRevenue,
       total_commission: Math.round(totalCommission * 100) / 100,
-      active_vendors: vendorIds.length,
+      total_vendors: vendorIds.length,
+      active_vendors: (vendors ?? []).filter((v) => v.status === "active").length,
       trend,
       vendor_breakdown: vendorBreakdown,
     });

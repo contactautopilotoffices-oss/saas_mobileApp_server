@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
-import { canManageProperty } from "@/lib/authorization";
+import { canManageMeetingRooms } from "./_lib/permissions";
 
 export async function GET(request: NextRequest) {
   try {
@@ -45,13 +45,23 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { name, photo_url, propertyId, location, capacity, size, amenities, status = "active" } = body;
+    const { name, photo_url, propertyId, location, capacity, size, amenities, status = "active", hourly_rate } = body;
     if (!name || !photo_url || !propertyId || !capacity) {
       return NextResponse.json({ error: "Missing required fields: name, photo_url, propertyId, capacity" }, { status: 400 });
     }
 
-    if (!(await canManageProperty(auth.user.id, propertyId))) {
+    if (!(await canManageMeetingRooms(auth.user.id, propertyId))) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
+    // Web: price per hour is optional, only sent when set, so creating rooms keeps working
+    // even before the hourly_rate migration (20261104000002) is applied.
+    let hourlyRate: number | null = null;
+    if (hourly_rate !== undefined && hourly_rate !== null && hourly_rate !== "") {
+      hourlyRate = typeof hourly_rate === "number" || typeof hourly_rate === "string" ? Number(hourly_rate) : NaN;
+      if (!Number.isFinite(hourlyRate) || hourlyRate < 0) {
+        return NextResponse.json({ error: "Price per hour must be a number of 0 or more" }, { status: 400 });
+      }
     }
 
     const admin = createAdminClient();
@@ -68,7 +78,8 @@ export async function POST(request: NextRequest) {
         size,
         amenities: amenities || [],
         status,
-        created_by: auth.user.id
+        created_by: auth.user.id,
+        ...(hourlyRate !== null ? { hourly_rate: hourlyRate } : {})
       })
       .select("*")
       .single();

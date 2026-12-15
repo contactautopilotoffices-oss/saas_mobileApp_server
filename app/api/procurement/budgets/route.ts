@@ -3,6 +3,10 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 import { canManageOrganization, canManageProperty } from "@/lib/authorization";
 import { canUserSeePrices } from "@/lib/procurement";
+import { getPropertyOrganization } from "../_lib/catalogAccess";
+
+// Port of web app/api/procurement/budgets/route.ts: GET masks amounts with canUserSeePrices,
+// POST upserts the current month's budget. Mobile keeps its property-access / manager gates.
 
 export async function GET(request: NextRequest) {
   try {
@@ -52,13 +56,23 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { property_id, organization_id, budget_type, total_amount } = body;
 
-    if (!property_id || !organization_id || !budget_type || total_amount === undefined) {
+    // Web does not require organization_id; it is taken from the property here, and a
+    // mismatching body value is rejected so an org manager cannot write another org's budget.
+    if (!property_id || !budget_type || total_amount === undefined) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
+    }
+
+    const propertyOrg = await getPropertyOrganization(property_id);
+    if (!propertyOrg) {
+      return NextResponse.json({ error: "Property not found" }, { status: 404 });
+    }
+    if (organization_id && organization_id !== propertyOrg) {
+      return NextResponse.json({ error: "Property does not belong to this organization" }, { status: 400 });
     }
 
     const canManage =
       (await canManageProperty(auth.user.id, property_id)) ||
-      (await canManageOrganization(auth.user.id, organization_id));
+      (await canManageOrganization(auth.user.id, propertyOrg));
     if (!canManage) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
@@ -70,7 +84,7 @@ export async function POST(request: NextRequest) {
       .upsert(
         {
           property_id,
-          organization_id,
+          organization_id: propertyOrg,
           budget_type,
           total_amount,
           period_start: periodStart,

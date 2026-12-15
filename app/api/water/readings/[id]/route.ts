@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth";
-import { canManageProperty } from "@/lib/authorization";
+import { canWritePropertyMemberData } from "@/lib/authorization";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { invalidateWaterAnalytics } from "../../_shared";
 
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -24,7 +25,8 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     }
 
     const propertyId = (reading.source as any)?.property_id;
-    const hasAccess = await canManageProperty(auth.user.id, propertyId);
+    // Web: any active property member may delete a reading.
+    const hasAccess = await canWritePropertyMemberData(auth.user.id, propertyId);
     if (!hasAccess) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
@@ -35,6 +37,8 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
       console.error("[saas-mobile-server] water readings DELETE error:", error);
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
+
+    await invalidateWaterAnalytics(propertyId);
 
     return NextResponse.json({ success: true });
   } catch (error) {

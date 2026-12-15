@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { isLiveStockItem, OLD_ITEM_LOCKED_MESSAGE } from "../../../_lib/stockSource";
 
 /**
  * GET /api/stock/items/[id]/barcode
@@ -71,7 +72,7 @@ export async function POST(
 
     const { data: item, error: fetchError } = await admin
       .from("stock_items")
-      .select("id, name, item_code, property_id")
+      .select("*")
       .eq("id", id)
       .single();
 
@@ -84,6 +85,11 @@ export async function POST(
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
+    // Old-list rows are frozen (web DB guard trigger; service-role writes skip it).
+    if (!(await isLiveStockItem(item.property_id, item))) {
+      return NextResponse.json({ error: OLD_ITEM_LOCKED_MESSAGE }, { status: 409 });
+    }
+
     // Fetch property code for barcode generation
     const { data: property, error: propError } = await admin
       .from("properties")
@@ -91,10 +97,14 @@ export async function POST(
       .eq("id", item.property_id)
       .single();
 
-    const propCode = property?.code?.toUpperCase() || "STK";
+    if (propError || !property) {
+      return NextResponse.json({ error: "Property not found" }, { status: 404 });
+    }
 
-    // Generate new barcode
-    const newBarcode = `${propCode}-ITEM-${(Date.now() * 1000 + Math.floor(Math.random() * 1000)).toString().substring(0, 13)}`;
+    // Same format as web POST /api/properties/[propertyId]/stock/items/[itemId]/barcode
+    const newBarcode = property.code
+      ? `${property.code.toUpperCase()}-ITEM-${(Date.now() * 1000 + Math.random()).toString().substring(0, 13)}`
+      : `ITEM-${(Date.now() * 1000 + Math.random()).toString().substring(0, 13)}`;
 
     // Generate new QR code data
     const qrCodeData = {
@@ -124,7 +134,10 @@ export async function POST(
     return NextResponse.json({
       success: true,
       barcode: newBarcode,
+      barcode_format: "CODE128",
       qr_code_data: qrCodeData,
+      item_name: item.name,
+      item_code: item.item_code,
       message: "Barcode regenerated successfully",
     });
   } catch (err) {

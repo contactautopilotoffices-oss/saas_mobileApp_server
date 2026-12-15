@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { getAuthenticatedUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { checkPpmWriteAccess } from "../../_lib/ppmShared";
 
 const BUCKET = "ppm-attachments";
 
@@ -33,12 +34,18 @@ export async function POST(
       return NextResponse.json({ error: "PPM schedule not found" }, { status: 404 });
     }
 
-    const access = await getPropertyAccess(auth.user.id, schedule.property_id);
-    if (!access.authorized) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
+    const denied = await checkPpmWriteAccess(auth.user.id, schedule.property_id);
+    if (denied) return denied;
 
-    const formData = await request.formData();
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return NextResponse.json(
+        { error: "Expected multipart/form-data with file and attach_type" },
+        { status: 400 }
+      );
+    }
     const file = formData.get("file") as File | null;
     const attachType = formData.get("attach_type") as "photo" | "doc" | "invoice" | null;
 
@@ -52,7 +59,7 @@ export async function POST(
       );
     }
 
-    const ext = file.name.split(".").pop() || "bin";
+    const ext = (file.name || "").split(".").pop() || "bin";
     const path = `${id}/${attachType}_${Date.now()}.${ext}`;
     const arrayBuffer = await file.arrayBuffer();
     const buffer = new Uint8Array(arrayBuffer);
@@ -75,58 +82,36 @@ export async function POST(
     const { data: urlData } = admin.storage.from(BUCKET).getPublicUrl(path);
     const url = urlData.publicUrl;
 
-    // Update attachments JSONB column
+    // Store the url in the attachments JSON and the legacy column in ONE update
+    // (same as web POST /api/ppm/schedules/[id]/attachments).
     const { data: existing } = await admin
       .from("ppm_schedules")
-      .select("attachments")
+      .select("attachments, completion_photos, completion_doc_url, invoice_url")
       .eq("id", id)
       .single();
 
     const currentAttachments: Record<string, any> = existing?.attachments || {};
+    const updatePayload: Record<string, unknown> = { updated_at: new Date().toISOString() };
 
     if (attachType === "photo") {
       const photos: string[] = Array.isArray(currentAttachments.photos)
         ? currentAttachments.photos
         : [];
       currentAttachments.photos = [...photos, url];
-      // Also update legacy completion_photos column for compatibility
-      const { data: scheduleData } = await admin
-        .from("ppm_schedules")
-        .select("completion_photos")
-        .eq("id", id)
-        .single();
-      const legacyPhotos: string[] = scheduleData?.completion_photos || [];
-      await admin
-        .from("ppm_schedules")
-        .update({
-          completion_photos: [...legacyPhotos, url],
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", id);
+      const legacyPhotos: string[] = existing?.completion_photos || [];
+      updatePayload.completion_photos = [...legacyPhotos, url];
     } else if (attachType === "doc") {
       currentAttachments.certificate = url;
-      await admin
-        .from("ppm_schedules")
-        .update({
-          completion_doc_url: url,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", id);
+      updatePayload.completion_doc_url = url;
     } else {
       currentAttachments.invoice = url;
-      await admin
-        .from("ppm_schedules")
-        .update({
-          invoice_url: url,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", id);
+      updatePayload.invoice_url = url;
     }
+    updatePayload.attachments = currentAttachments;
 
-    // Update attachments JSONB
     const { error: updateError } = await admin
       .from("ppm_schedules")
-      .update({ attachments: currentAttachments, updated_at: new Date().toISOString() })
+      .update(updatePayload)
       .eq("id", id);
 
     if (updateError) {
@@ -180,10 +165,8 @@ export async function DELETE(
       return NextResponse.json({ error: "PPM schedule not found" }, { status: 404 });
     }
 
-    const access = await getPropertyAccess(auth.user.id, schedule.property_id);
-    if (!access.authorized) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
+    const denied = await checkPpmWriteAccess(auth.user.id, schedule.property_id);
+    if (denied) return denied;
 
     // Try to remove from storage
     try {
@@ -244,7 +227,9 @@ export async function DELETE(
 
 /**
  * PATCH /api/ppm/[id]/attachments
- * Update attachments JSONB directly (backward compat).
+ * Update attachment fields directly (backward compat). Restricted to
+ * attachments.{photos,certificate,invoice}, completion_photos,
+ * completion_doc_url and invoice_url.
  */
 export async function PATCH(
   request: NextRequest,
@@ -257,7 +242,10 @@ export async function PATCH(
     }
 
     const { id } = await context.params;
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Invalid body" }, { status: 400 });
+    }
     const admin = createAdminClient();
 
     const { data: schedule } = await admin
@@ -268,12 +256,77 @@ export async function PATCH(
 
     if (!schedule) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-    const access = await getPropertyAccess(auth.user.id, schedule.property_id);
-    if (!access.authorized) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    const denied = await checkPpmWriteAccess(auth.user.id, schedule.property_id);
+    if (denied) return denied;
+
+    // Only the attachment fields the web attachments API manages may be written
+    // here (no mass assignment of arbitrary ppm_schedules columns).
+    const { data: current } = await admin
+      .from("ppm_schedules")
+      .select("attachments")
+      .eq("id", id)
+      .single();
+
+    const isStr = (v: unknown) => typeof v === "string" || v === null;
+    const isStrArray = (v: unknown) =>
+      Array.isArray(v) && v.every((x) => typeof x === "string");
+
+    const updatePayload: Record<string, unknown> = {};
+    if (body.completion_photos !== undefined) {
+      if (!isStrArray(body.completion_photos)) {
+        return NextResponse.json({ error: "completion_photos must be a string array" }, { status: 400 });
+      }
+      updatePayload.completion_photos = body.completion_photos;
+    }
+    if (body.completion_doc_url !== undefined) {
+      if (!isStr(body.completion_doc_url)) {
+        return NextResponse.json({ error: "completion_doc_url must be a string" }, { status: 400 });
+      }
+      updatePayload.completion_doc_url = body.completion_doc_url;
+    }
+    if (body.invoice_url !== undefined) {
+      if (!isStr(body.invoice_url)) {
+        return NextResponse.json({ error: "invoice_url must be a string" }, { status: 400 });
+      }
+      updatePayload.invoice_url = body.invoice_url;
+    }
+    if (body.attachments !== undefined) {
+      const incoming = body.attachments;
+      if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+        return NextResponse.json({ error: "attachments must be an object" }, { status: 400 });
+      }
+      // Merge only photos / certificate / invoice; completion stamps
+      // (completed_by, completed_at, ...) stay server-owned.
+      const merged: Record<string, any> = { ...((current?.attachments as Record<string, any>) || {}) };
+      if (incoming.photos !== undefined) {
+        if (!isStrArray(incoming.photos)) {
+          return NextResponse.json({ error: "attachments.photos must be a string array" }, { status: 400 });
+        }
+        merged.photos = incoming.photos;
+      }
+      if (incoming.certificate !== undefined) {
+        if (!isStr(incoming.certificate)) {
+          return NextResponse.json({ error: "attachments.certificate must be a string" }, { status: 400 });
+        }
+        merged.certificate = incoming.certificate;
+      }
+      if (incoming.invoice !== undefined) {
+        if (!isStr(incoming.invoice)) {
+          return NextResponse.json({ error: "attachments.invoice must be a string" }, { status: 400 });
+        }
+        merged.invoice = incoming.invoice;
+      }
+      updatePayload.attachments = merged;
+    }
+
+    if (Object.keys(updatePayload).length === 0) {
+      return NextResponse.json({ error: "No updatable attachment fields provided" }, { status: 400 });
+    }
+    updatePayload.updated_at = new Date().toISOString();
 
     const { data, error } = await admin
       .from("ppm_schedules")
-      .update(body)
+      .update(updatePayload)
       .eq("id", id)
       .select()
       .single();

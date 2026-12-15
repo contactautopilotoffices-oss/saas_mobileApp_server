@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAnonClient } from "@/lib/supabase/client";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { verifySupabaseJwt, canVerifyLocally } from "@/lib/jwt";
+import { getCache, setCache, deleteCache } from "@/lib/cache";
 
 export interface AuthenticatedUser {
   id: string;
@@ -27,6 +29,31 @@ export async function getAuthenticatedUser(request: NextRequest): Promise<{
     };
   }
 
+  // Fast path: verify the JWT signature locally. This replaces a 100 to 300 ms
+  // HTTP round trip to Supabase Auth that previously ran on EVERY request to
+  // every route, before any cache lookup.
+  //
+  // On anything it cannot verify it falls THROUGH to the network check rather
+  // than rejecting. That matters: Supabase projects using asymmetric signing keys
+  // (ES256/RS256) issue tokens this HS256 path cannot validate, and a hard reject
+  // there would 401 every single request. Falling through means the worst case is
+  // the old behaviour (one extra round trip), never a lockout. Security is
+  // unchanged because a forged token fails both checks.
+  if (canVerifyLocally()) {
+    const claims = verifySupabaseJwt(token);
+    if (claims) {
+      return {
+        token,
+        user: {
+          id: claims.sub,
+          email: typeof claims.email === "string" ? claims.email : undefined
+        }
+      };
+    }
+  }
+
+  // Authoritative check: used when no JWT secret is configured, when the token is
+  // not HS256, or when local verification rejected it.
   const supabase = createAnonClient(token);
   const { data, error } = await supabase.auth.getUser(token);
 
@@ -72,10 +99,208 @@ const MST_ROLES = ['mst', 'master_admin', 'super_admin'];
 // Mirrors saas_one web app property-access logic + super_tenant portfolio check.
 // Any user that can READ property data passes this gate.
 
-export async function getPropertyAccess(userId: string, propertyId: string) {
-  const admin = createAdminClient();
+export type PropertyAccess =
+  | { authorized: true; role: string }
+  | { authorized: false; role?: undefined };
 
-  console.log(`[getPropertyAccess] START userId: ${userId}, propertyId: ${propertyId}`);
+/** How long a property-access decision is trusted in Redis. */
+const ACCESS_CACHE_TTL_SECONDS = 5 * 60;
+
+/**
+ * In-process fallback TTL, in ms.
+ *
+ * Deliberately much shorter than the Redis TTL: an in-memory entry cannot be
+ * invalidated from another instance, so the window in which a revoked membership
+ * still passes must stay small. This exists so the saved DB round trips do not
+ * depend on Redis being configured.
+ */
+const ACCESS_MEMO_TTL_MS = 60 * 1000;
+
+/** Bound the map so a long-lived instance cannot grow it without limit. */
+const ACCESS_MEMO_MAX_ENTRIES = 500;
+
+const accessMemo = new Map<string, { role: string; at: number }>();
+
+function accessCacheKey(userId: string, propertyId: string): string {
+  return `access:${userId}:${propertyId}`;
+}
+
+function readMemo(key: string): string | null {
+  const hit = accessMemo.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > ACCESS_MEMO_TTL_MS) {
+    accessMemo.delete(key);
+    return null;
+  }
+  return hit.role;
+}
+
+function writeMemo(key: string, role: string): void {
+  if (accessMemo.size >= ACCESS_MEMO_MAX_ENTRIES) {
+    // Evict the oldest insertion; Map preserves insertion order.
+    const oldest = accessMemo.keys().next().value;
+    if (oldest !== undefined) accessMemo.delete(oldest);
+  }
+  accessMemo.set(key, { role, at: Date.now() });
+}
+
+/**
+ * Drop a cached access decision.
+ *
+ * Call this whenever a membership changes (added, removed, role changed, or
+ * deactivated) so a revoked user stops passing the gate before the TTL lapses.
+ */
+export async function invalidatePropertyAccess(userId: string, propertyId: string): Promise<void> {
+  const key = accessCacheKey(userId, propertyId);
+  accessMemo.delete(key);
+  await deleteCache(key);
+}
+
+/**
+ * Property access gate, cached.
+ *
+ * The underlying resolver runs 2 to 4 sequential DB queries, and it ran on every
+ * single request to every property-scoped route, including requests that then
+ * hit a Redis cache and did no other DB work at all. Caching the decision for a
+ * few minutes removes that fixed cost from the hot path.
+ *
+ * Only positive decisions are cached. A denial is cheap to recompute and must
+ * not be sticky: a user who has just been granted access should not be locked
+ * out for the rest of the TTL.
+ */
+export async function getPropertyAccess(
+  userId: string,
+  propertyId: string
+): Promise<PropertyAccess> {
+  const key = accessCacheKey(userId, propertyId);
+
+  // 1. In-process memo: no network at all.
+  const memoRole = readMemo(key);
+  if (memoRole) return { authorized: true, role: memoRole };
+
+  // 2. Redis, when configured (shared across instances).
+  const cached = await getCache<{ role: string }>(key);
+  if (cached?.role) {
+    writeMemo(key, cached.role);
+    return { authorized: true, role: cached.role };
+  }
+
+  // 3. The real thing: 2 to 4 sequential DB queries.
+  const result = await resolvePropertyAccess(userId, propertyId);
+
+  if (result.authorized && result.role) {
+    writeMemo(key, result.role);
+    await setCache(key, { role: result.role }, ACCESS_CACHE_TTL_SECONDS);
+  }
+
+  return result;
+}
+
+// ── Org-scope caching helpers (used by lib/queryScope.ts) ──────────────────
+// Same policy as getPropertyAccess above: positive decisions only, Redis TTL
+// ACCESS_CACHE_TTL_SECONDS, in-process memo ACCESS_MEMO_TTL_MS, and an explicit
+// invalidate call for membership changes. A denial is never cached, so a user
+// who was just added is not locked out, and no answer here is ever more
+// permissive than the uncached lookup it replaces.
+
+function orgMemberCacheKey(userId: string, orgId: string): string {
+  return `orgmember:${userId}:${orgId}`;
+}
+
+function masterAdminCacheKey(userId: string): string {
+  return `masteradmin:${userId}`;
+}
+
+/** Memo first, then Redis (re-warming the memo). Null when neither has it. */
+async function readPositiveDecision(key: string): Promise<string | null> {
+  const memo = readMemo(key);
+  if (memo) return memo;
+  const cached = await getCache<{ role: string }>(key);
+  if (cached?.role) {
+    writeMemo(key, cached.role);
+    return cached.role;
+  }
+  return null;
+}
+
+async function writePositiveDecision(key: string, value: string): Promise<void> {
+  writeMemo(key, value);
+  await setCache(key, { role: value }, ACCESS_CACHE_TTL_SECONDS);
+}
+
+/** True only if a cached positive "is master admin" decision exists. */
+export async function getCachedMasterAdmin(userId: string): Promise<boolean> {
+  return (await readPositiveDecision(masterAdminCacheKey(userId))) !== null;
+}
+
+/** Record a positive "is master admin" decision. Never call with a negative. */
+export async function cacheMasterAdmin(userId: string): Promise<void> {
+  await writePositiveDecision(masterAdminCacheKey(userId), "master_admin");
+}
+
+/**
+ * Orgs (of those asked) the user is already known, from cache, to belong to.
+ * Missing orgs are simply "unknown" and must be resolved against the DB.
+ */
+export async function getCachedOrgMemberships(userId: string, orgIds: string[]): Promise<Set<string>> {
+  const hits = await Promise.all(
+    orgIds.map(async (orgId) => ((await readPositiveDecision(orgMemberCacheKey(userId, orgId))) ? orgId : null))
+  );
+  return new Set(hits.filter((o): o is string => o !== null));
+}
+
+/** Record that the user belongs to these orgs (verified against the DB). */
+export async function cacheOrgMemberships(userId: string, orgIds: string[]): Promise<void> {
+  await Promise.all(orgIds.map((orgId) => writePositiveDecision(orgMemberCacheKey(userId, orgId), "member")));
+}
+
+/**
+ * Drop cached org-scope decisions for a user.
+ *
+ * Call whenever an org membership or a property membership in that org changes
+ * (removed, deactivated), and with no orgId when master-admin status changes.
+ * Same contract as invalidatePropertyAccess.
+ */
+export async function invalidateOrgAccess(userId: string, orgId?: string): Promise<void> {
+  const keys = orgId ? [orgMemberCacheKey(userId, orgId)] : [masterAdminCacheKey(userId)];
+  for (const key of keys) {
+    accessMemo.delete(key);
+    await deleteCache(key);
+  }
+}
+
+/**
+ * Drop every cached access decision for a user: all their property decisions, all their
+ * org decisions and the master-admin flag. Call after any membership removal, deactivation
+ * or role change so a revoked user doesn't keep access for the cache TTL.
+ * Org-level roles grant access to every property of the org, so those are cleared too.
+ * Best effort: failures are logged, never thrown.
+ */
+export async function invalidateAllAccessForUser(userId: string): Promise<void> {
+  try {
+    const admin = createAdminClient();
+    const [{ data: props }, { data: orgs }] = await Promise.all([
+      admin.from("property_memberships").select("property_id").eq("user_id", userId),
+      admin.from("organization_memberships").select("organization_id").eq("user_id", userId),
+    ]);
+    const orgIds = Array.from(new Set((orgs ?? []).map((r: any) => r.organization_id).filter(Boolean)));
+    const propertyIds = new Set<string>((props ?? []).map((r: any) => r.property_id).filter(Boolean));
+    if (orgIds.length > 0) {
+      const { data: orgProps } = await admin.from("properties").select("id").in("organization_id", orgIds);
+      for (const p of orgProps ?? []) propertyIds.add((p as any).id);
+    }
+    await Promise.all([
+      ...Array.from(propertyIds).map((pid) => invalidatePropertyAccess(userId, pid)),
+      ...orgIds.map((oid) => invalidateOrgAccess(userId, oid)),
+      invalidateOrgAccess(userId),
+    ]);
+  } catch (err) {
+    console.error("[auth] invalidateAllAccessForUser failed:", err);
+  }
+}
+
+async function resolvePropertyAccess(userId: string, propertyId: string): Promise<PropertyAccess> {
+  const admin = createAdminClient();
 
   // 1. Master admin bypass
   const { data: userProfile } = await admin
@@ -85,7 +310,6 @@ export async function getPropertyAccess(userId: string, propertyId: string) {
     .maybeSingle();
 
   if (userProfile?.is_master_admin) {
-    console.log(`[getPropertyAccess] Master admin bypass`);
     return { authorized: true, role: "master_admin" };
   }
 
@@ -108,7 +332,6 @@ export async function getPropertyAccess(userId: string, propertyId: string) {
     .maybeSingle();
 
   if (pmError) console.error(`[getPropertyAccess] Property membership error:`, pmError);
-  console.log(`[getPropertyAccess] propertyMembership:`, propertyMembership);
 
   if (propertyMembership) {
     // MST users from property_memberships get access
@@ -130,7 +353,6 @@ export async function getPropertyAccess(userId: string, propertyId: string) {
       .maybeSingle();
 
     if (omError) console.error(`[getPropertyAccess] Org membership error:`, omError);
-    console.log(`[getPropertyAccess] orgMembership:`, orgMembership);
 
     if (orgMembership) {
       // MST users get access to ALL properties in the org
@@ -163,6 +385,5 @@ export async function getPropertyAccess(userId: string, propertyId: string) {
     }
   }
 
-  console.log(`[getPropertyAccess] FAILED. Returning authorized: false`);
   return { authorized: false as const };
 }

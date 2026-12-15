@@ -15,7 +15,7 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { token, propertyId, deviceInfo } = body;
+    const { token, propertyId, deviceInfo, browser } = body;
 
     if (!token) {
       return NextResponse.json({ error: 'token is required' }, { status: 400 });
@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
           token,
           property_id: propertyId || null,
           device_info: deviceInfo || null,
-          browser: 'fcm-mobile',
+          browser: browser || 'fcm-mobile',
           is_active: true,
           updated_at: new Date().toISOString(),
         },

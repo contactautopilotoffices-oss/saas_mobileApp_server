@@ -51,7 +51,29 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
-    const { data, error } = await admin.from("grid_tariffs").update(body).eq("id", id).select().single();
+    // Allow-list the tariff columns (never property_id / created_by / id)
+    const updates: Record<string, unknown> = {};
+    if (body?.rate_per_unit !== undefined) {
+      const rate = Number(body.rate_per_unit);
+      if (!Number.isFinite(rate) || rate <= 0) {
+        return NextResponse.json({ error: "rate_per_unit must be a positive number" }, { status: 400 });
+      }
+      updates.rate_per_unit = rate;
+    }
+    if (body?.utility_provider !== undefined) updates.utility_provider = body.utility_provider || null;
+    if (body?.effective_from !== undefined && body.effective_from) updates.effective_from = String(body.effective_from);
+    if (body?.effective_to !== undefined) updates.effective_to = body.effective_to || null;
+    if (Object.keys(updates).length === 0) {
+      return NextResponse.json({ error: "No updatable fields supplied" }, { status: 400 });
+    }
+
+    const { data, error } = await admin
+      .from("grid_tariffs")
+      .update(updates)
+      .eq("id", id)
+      .eq("property_id", tariff.property_id)
+      .select()
+      .single();
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
     return NextResponse.json({ success: true, data });

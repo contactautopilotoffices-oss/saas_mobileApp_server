@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth";
+import { canManageDiesel } from "../../_lib/access";
 
 export async function DELETE(request: NextRequest, props: { params: Promise<{ id: string }> }) {
   try {
@@ -17,28 +18,29 @@ export async function DELETE(request: NextRequest, props: { params: Promise<{ id
     // Get the tariff to find its generator_id
     const { data: tariff, error: fetchError } = await admin
       .from("dg_tariffs")
-      .select("generator_id")
+      .select("generator_id, effective_from, generators(property_id)")
       .eq("id", tariffId)
       .single();
 
     if (fetchError || !tariff) return NextResponse.json({ error: "Tariff not found" }, { status: 404 });
 
+    const generator = (Array.isArray(tariff.generators) ? tariff.generators[0] : tariff.generators) as { property_id?: string } | null;
+    if (!generator?.property_id || !(await canManageDiesel(auth.user.id, generator.property_id))) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
     // Delete it
     const { error: deleteError } = await admin.from("dg_tariffs").delete().eq("id", tariffId);
     if (deleteError) return NextResponse.json({ error: "Failed to delete tariff" }, { status: 500 });
 
-    // Reopen previous tariff if exists
-    const { data: prevTariff } = await admin
+    // Heal the timeline like web: re-open the tariff this one had closed (effective_to = day before)
+    const dayBefore = new Date(tariff.effective_from);
+    dayBefore.setDate(dayBefore.getDate() - 1);
+    await admin
       .from("dg_tariffs")
-      .select("id")
+      .update({ effective_to: null })
       .eq("generator_id", tariff.generator_id)
-      .order("effective_from", { ascending: false })
-      .limit(1)
-      .single();
-
-    if (prevTariff) {
-      await admin.from("dg_tariffs").update({ effective_to: null }).eq("id", prevTariff.id);
-    }
+      .eq("effective_to", dayBefore.toISOString().split("T")[0]);
 
     return NextResponse.json({ success: true }, { status: 200 });
   } catch (error) {

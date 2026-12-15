@@ -41,6 +41,9 @@ Required:
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `GROQ_API_KEY`
 
+Checklist AI features (photo scoring, Vision Lab, layout analyzer) also read `engy` / `COUNCIL_API_KEY`,
+`COUNCIL_BASE_URL`, `GROQ_LAYOUT_API_KEY` and `GROQ_VISION_MODEL`. See `AI_ENV.md`.
+
 ## Run locally
 
 ```bash

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthenticatedUser } from "@/lib/auth";
+import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { getPropertyOrganizationId } from "@/lib/authorization";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getCache, setCache, CACHE_TTL } from "@/lib/cache";
 
@@ -16,6 +17,22 @@ export async function GET(request: NextRequest) {
 
     if (!propertyId || propertyId === 'undefined' || propertyId === 'null') {
       return NextResponse.json({ error: 'propertyId is required' }, { status: 400 });
+    }
+
+    // Same gate as the other ticket routes: the caller must be able to read this property.
+    // Checked before the cache so cached stats are never served to a non-member.
+    const access = await getPropertyAccess(auth.user.id, propertyId);
+    if (!access.authorized) {
+      return NextResponse.json({ error: "Access denied to this property" }, { status: 403 });
+    }
+
+    // The stats are property-scoped; an orgId, if sent, must be the property's own organization
+    // so it cannot widen the RPC's scope to another organization.
+    if (orgId) {
+      const propertyOrgId = await getPropertyOrganizationId(propertyId);
+      if (!propertyOrgId || propertyOrgId !== orgId) {
+        return NextResponse.json({ error: "orgId does not match this property" }, { status: 403 });
+      }
     }
 
     const cacheKey = `tickets:stats:${orgId ?? 'none'}:${propertyId ?? 'none'}`;

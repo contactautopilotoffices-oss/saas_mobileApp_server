@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { canManageProperty } from "@/lib/authorization";
 
 interface CreateMembershipRequest {
   user_id: string;
@@ -28,7 +29,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
 
+    // Writing memberships is an admin action (web: /api/users/assign-property); self-onboarding
+    // goes through POST /api/users/onboarding, which keeps the membership pending approval.
+    if (!(await canManageProperty(auth.user.id, property_id))) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
     const admin = createAdminClient();
+
+    const { data: property } = await admin
+      .from("properties")
+      .select("organization_id")
+      .eq("id", property_id)
+      .maybeSingle();
+    if (!property || property.organization_id !== organization_id) {
+      return NextResponse.json({ error: "Property does not belong to the supplied organization" }, { status: 400 });
+    }
 
     const { data: membership, error } = await admin
       .from("property_memberships")

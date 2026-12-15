@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { authorizeRpc } from "./_lib/allowlist";
 
 export async function POST(request: NextRequest) {
   try {
@@ -14,10 +15,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Missing or invalid 'fn' field" }, { status: 400 });
     }
 
-    const { fn, params = {} } = body;
+    const fn: string = body.fn;
+
+    // Only explicitly allow-listed, read-only functions run, each with its own access
+    // check and a server-built parameter object. Everything else is 403.
+    const check = await authorizeRpc(fn, auth.user.id, body.params);
+    if (!check.ok) {
+      return NextResponse.json({ error: check.error }, { status: check.status });
+    }
+
     const admin = createAdminClient();
 
-    const { data, error } = await admin.rpc(fn, params);
+    const { data, error } = await admin.rpc(fn, check.params);
 
     if (error) {
       console.error(`[rpc] Supabase RPC error for "${fn}":`, error);

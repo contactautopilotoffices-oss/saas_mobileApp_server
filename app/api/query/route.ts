@@ -4,9 +4,8 @@ import {
   applyQueryFilters,
   applyQueryOrdering,
   getAuthorizedSupabase,
-  extractPropertyIdFromQuery,
 } from "@/lib/mobileClient";
-import { getPropertyAccess } from "@/lib/auth";
+import { checkReadScope } from "@/lib/queryScope";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 function buildMutationQuery(client: any, body: QueryRequestBody) {
@@ -61,41 +60,25 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "table and action are required" }, { status: 400 });
     }
 
+    // Reads only. Every app write goes through a dedicated route that applies the web
+    // app's rules and side effects; generic writes would bypass them.
+    if (body.action !== "select") {
+      return NextResponse.json(
+        { error: "Writes are not allowed through /api/query; use the module's API route" },
+        { status: 405 }
+      );
+    }
+
     let client = auth.client;
 
-    // ── SELECT: bypass RLS, enforce explicit property/user scoping ─────────
-    if (body.action === "select") {
-      const propertyId = extractPropertyIdFromQuery(body);
-      const propertyIds = body.filters
-        ?.filter((f) => f.column === "property_id" && (f.op === "eq" || f.op === "in"))
-        .flatMap((f) => (Array.isArray(f.value) ? f.value : [f.value]));
-
-      const idsToCheck = propertyId ? [propertyId] : (propertyIds ?? []);
-
-      if (idsToCheck.length > 0) {
-        for (const id of idsToCheck) {
-          const access = await getPropertyAccess(auth.user.id, id);
-          if (!access.authorized) {
-            return NextResponse.json(
-              { error: "Forbidden: you do not have access to this property" },
-              { status: 403 }
-            );
-          }
-        }
-      } else if (body.table === "notifications") {
-        const userIdFilter = body.filters?.find(
-          (f) => f.op === "eq" && f.column === "user_id"
-        );
-        if (!userIdFilter || userIdFilter.value !== auth.user.id) {
-          return NextResponse.json(
-            { error: "Forbidden: you can only read your own notifications" },
-            { status: 403 }
-          );
-        }
-      }
-
-      client = createAdminClient();
+    // ── SELECT: runs on the admin client, so every read must prove its scope ──
+    // (lib/queryScope.ts). Unscoped reads used to return any table's rows to any user.
+    const scope = await checkReadScope(auth.user.id, body);
+    if (!scope.allowed) {
+      console.warn(`[saas-mobile-server] /api/query rejected ${body.table} read: ${scope.reason}`);
+      return NextResponse.json({ error: `Forbidden: ${scope.reason}` }, { status: 403 });
     }
+    client = createAdminClient();
 
     // ── Execute query ─────────────────────────────────────────────────────
     let query = buildMutationQuery(client, body);

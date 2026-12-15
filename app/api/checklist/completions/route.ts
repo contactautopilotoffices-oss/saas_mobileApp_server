@@ -18,7 +18,7 @@ export async function GET(request: NextRequest) {
     const admin = createAdminClient();
     let query = admin
       .from("sop_completions")
-      .select("*, user:users(id, full_name), items:sop_completion_items(*)")
+      .select("*, user:users!completed_by(id, full_name), items:sop_completion_items(*)")
       .eq("property_id", propertyId)
       .order("completed_at", { ascending: false })
       .limit(50);
@@ -53,60 +53,156 @@ export async function POST(request: NextRequest) {
     }
 
     const admin = createAdminClient();
+    const templateId = body.template_id;
+    const completionSelect = "*, user:users!completed_by(id, full_name), items:sop_completion_items(*)";
 
-    // Dedup check: Does this completion already exist?
-    let query = admin
+    // Mirrors web POST /api/properties/[propertyId]/sop/completions: the server works out the
+    // slot and due_at in IST, resumes the pre-generated slot if one exists, and only creates one
+    // as a fallback. Items are cloned by the fn_clone_sop_checklist_items trigger; we only self-heal.
+    const [{ data: property }, { data: template }] = await Promise.all([
+      admin.from("properties").select("organization_id").eq("id", propertyId).maybeSingle(),
+      admin
+        .from("sop_templates")
+        .select("id, frequency, start_time, end_time, items:sop_checklist_items(id)")
+        .eq("id", templateId)
+        .eq("property_id", propertyId)
+        .maybeSingle(),
+    ]);
+    if (!property) return NextResponse.json({ error: "Property not found" }, { status: 404 });
+    if (!template) return NextResponse.json({ error: "Template not found" }, { status: 404 });
+
+    const now = new Date();
+    const istNow = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+    const nowMins = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+    const istDate = (d: Date) => new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+    const startTime: string | null = (template as any).start_time;
+    const endTime: string | null = (template as any).end_time;
+
+    // Overnight shifts: before the end time, the run belongs to yesterday's date
+    let effectiveDate = istDate(now);
+    if (startTime && endTime) {
+      const [sH, sM] = startTime.slice(0, 5).split(":").map(Number);
+      const [eH, eM] = endTime.slice(0, 5).split(":").map(Number);
+      if (eH * 60 + eM < sH * 60 + sM && nowMins < eH * 60 + eM) {
+        effectiveDate = istDate(new Date(now.getTime() - 86400000));
+      }
+    }
+    const finalCompletionDate: string = body.completion_date || effectiveDate;
+
+    let slotTime: string;
+    let dueAt: string;
+    const hourlyMatch = (template as any).frequency?.match(/^every_(\d+)_hours?$/);
+    if (hourlyMatch && startTime) {
+      const intervalH = parseInt(hourlyMatch[1]);
+      const [sH, sM] = startTime.slice(0, 5).split(":").map(Number);
+      const startMins = sH * 60 + sM;
+      const [eH, eM] = (endTime || "23:59").slice(0, 5).split(":").map(Number);
+      const endMins = eH * 60 + eM;
+      let adjustedNowMins = nowMins;
+      if (endMins < startMins && nowMins < startMins) adjustedNowMins += 1440;
+      const slotStartTotalMins = startMins + Math.floor((adjustedNowMins - startMins) / (intervalH * 60)) * intervalH * 60;
+      const slotH = Math.floor(slotStartTotalMins / 60) % 24;
+      const slotM = slotStartTotalMins % 60;
+      let slotDateStr = finalCompletionDate;
+      if (slotStartTotalMins >= 1440) {
+        const d = new Date(finalCompletionDate);
+        d.setDate(d.getDate() + 1);
+        slotDateStr = d.toISOString().split("T")[0];
+      }
+      slotTime = `${String(slotH).padStart(2, "0")}:${String(slotM).padStart(2, "0")}:00`;
+      dueAt = new Date(`${slotDateStr}T${slotTime}+05:30`).toISOString();
+    } else {
+      slotTime = startTime ? (startTime.length === 5 ? `${startTime}:00` : startTime) : "00:00:00";
+      dueAt = new Date(`${finalCompletionDate}T${slotTime}+05:30`).toISOString();
+    }
+
+    // Resume: exact slot by due_at, then any pending/in-progress run for the date, then any run for the date
+    let { data: existingCompletion } = await admin
       .from("sop_completions")
-      .select("*, user:users(id, full_name), items:sop_completion_items(*)")
-      .eq("template_id", body.template_id)
-      .eq("property_id", propertyId)
-      .eq("completion_date", body.completion_date);
+      .select(completionSelect)
+      .eq("template_id", templateId)
+      .eq("due_at", dueAt)
+      .maybeSingle();
 
-    if (body.slot_time) {
-      query = query.eq("slot_time", body.slot_time);
+    if (!existingCompletion) {
+      const { data: pendingData } = await admin
+        .from("sop_completions")
+        .select(completionSelect)
+        .eq("template_id", templateId)
+        .eq("property_id", propertyId)
+        .eq("completion_date", finalCompletionDate)
+        .in("status", ["pending", "in_progress"])
+        .order("created_at", { ascending: false })
+        .limit(1);
+      existingCompletion = pendingData?.[0] ?? null;
+      if (!existingCompletion) {
+        const { data } = await admin
+          .from("sop_completions")
+          .select(completionSelect)
+          .eq("template_id", templateId)
+          .eq("property_id", propertyId)
+          .eq("completion_date", finalCompletionDate)
+          .order("created_at", { ascending: false })
+          .limit(1);
+        existingCompletion = data?.[0] ?? null;
+      }
     }
 
-    const { data: existingData } = await query.order('created_at', { ascending: false }).limit(1);
-    
-    if (existingData && existingData.length > 0) {
-      return NextResponse.json({ completion: existingData[0] });
+    if (!existingCompletion) {
+      // Fallback for a slot the scheduler did not pre-generate
+      const { data: newCompletion, error: insertError } = await admin
+        .from("sop_completions")
+        .insert({
+          template_id: templateId,
+          property_id: propertyId,
+          organization_id: property.organization_id,
+          due_at: dueAt,
+          completion_date: finalCompletionDate,
+          slot_time: slotTime,
+          status: "pending",
+        })
+        .select("id")
+        .single();
+      // A unique-constraint error means another device just created it
+      const lookupId = newCompletion?.id;
+      const { data: created } = lookupId
+        ? await admin.from("sop_completions").select(completionSelect).eq("id", lookupId).single()
+        : await admin.from("sop_completions").select(completionSelect).eq("template_id", templateId).eq("due_at", dueAt).maybeSingle();
+      if (!created) {
+        console.error("[saas-mobile-server] checklist start insert error:", insertError);
+        return NextResponse.json({ error: "Failed to start checklist" }, { status: 500 });
+      }
+      existingCompletion = created;
     }
 
-    // Insert completion
-    const { data, error } = await admin
-      .from("sop_completions")
-      .insert({
-        template_id: body.template_id,
-        property_id: propertyId,
-        organization_id: body.organization_id ?? null,
-        completed_by: body.completed_by ?? auth.user.id,
-        status: body.status ?? "in_progress",
-        completion_date: body.completion_date,
-        slot_time: body.slot_time ?? null,
-      })
-      .select("*, user:users(id, full_name)")
-      .single();
-    if (error) return NextResponse.json({ error: "Failed to start checklist" }, { status: 500 });
-
-    // Auto-create completion items from template items
-    const { data: templateItems } = await admin
-      .from("sop_checklist_items")
-      .select("id")
-      .eq("template_id", body.template_id)
-      .order("order_index", { ascending: true });
-
-    let createdItems = [];
-    if (templateItems && templateItems.length > 0) {
-      const itemsPayload = templateItems.map((item: any) => ({
-        completion_id: data.id,
-        checklist_item_id: item.id,
-        is_checked: false,
-      }));
-      const { data: insertedItems } = await admin.from("sop_completion_items").insert(itemsPayload).select("*");
-      createdItems = insertedItems || itemsPayload;
+    // Self-heal: add completion items for any template item that has none
+    const existingItemIds = new Set((existingCompletion.items || []).map((i: any) => i.checklist_item_id));
+    const missing = ((template as any).items || []).filter((ti: any) => !existingItemIds.has(ti.id));
+    if (missing.length > 0) {
+      await admin.from("sop_completion_items").insert(
+        missing.map((ti: any) => ({ completion_id: existingCompletion.id, checklist_item_id: ti.id, is_checked: false })),
+      );
+      const { data: healed } = await admin.from("sop_completions").select(completionSelect).eq("id", existingCompletion.id).single();
+      if (healed) existingCompletion = healed;
     }
 
-    return NextResponse.json({ completion: { ...data, items: createdItems } });
+    if (existingCompletion.status === "pending" || existingCompletion.status === "missed") {
+      const [sH, sM] = (startTime ?? "00:00").slice(0, 5).split(":").map(Number);
+      const [eH, eM] = (endTime ?? "23:59").slice(0, 5).split(":").map(Number);
+      const startM = sH * 60 + sM;
+      const endM = eH * 60 + eM;
+      const isAfterWindow = endM <= startM ? nowMins >= endM && nowMins < startM : nowMins >= endM;
+      const isLate = existingCompletion.status === "missed" || isAfterWindow;
+      const startedAt = new Date().toISOString();
+      await admin
+        .from("sop_completions")
+        .update({ status: "in_progress", started_at: startedAt, completed_by: auth.user.id, is_late: isLate })
+        .eq("id", existingCompletion.id);
+      existingCompletion = { ...existingCompletion, status: "in_progress", started_at: startedAt, completed_by: auth.user.id, is_late: isLate };
+    }
+
+    return NextResponse.json({ completion: existingCompletion });
   } catch (error) {
     console.error("[saas-mobile-server] checklist completions POST error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

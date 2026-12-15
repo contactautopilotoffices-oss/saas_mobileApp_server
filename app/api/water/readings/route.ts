@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { isInternalPropertyMember } from "@/lib/authorization";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { invalidateWaterAnalytics } from "../_shared";
 
 export async function GET(request: NextRequest) {
   try {
@@ -22,6 +24,10 @@ export async function GET(request: NextRequest) {
 
     const access = await getPropertyAccess(auth.user.id, propertyId);
     if (!access.authorized) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    // Web guardProperty: tenants, clients, residents and vendors are refused (saas_one backend/lib/auth/callerAccess.ts).
+    if (!(await isInternalPropertyMember(auth.user.id, propertyId))) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -99,101 +105,81 @@ export async function POST(request: NextRequest) {
     if (!access.authorized) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
-
-    const admin = createAdminClient();
-    const savedReadings = [];
-
-    // Helper to resolve a tariff from the embedded RPC result or fallback to a direct query.
-    // The fallback protects against RPC timezone/edge-case mismatches so computed_cost is always populated.
-    async function resolveTariff(sourceId: string, readingDate: string) {
-      const { data: tariffData } = await admin.rpc("get_active_water_tariff", {
-        p_source_id: sourceId,
-        p_date: readingDate,
-      });
-      const tariffRow = Array.isArray(tariffData) ? tariffData[0] : tariffData;
-      if (tariffRow) return tariffRow as { id: string; rate_per_unit: number };
-
-      const { data: fallbackTariffs } = await admin
-        .from("water_tariffs")
-        .select("id, rate_per_unit, effective_from")
-        .eq("source_id", sourceId)
-        .lte("effective_from", readingDate)
-        .order("effective_from", { ascending: false })
-        .limit(1);
-      const fallback = (fallbackTariffs ?? [])[0];
-      if (fallback) return fallback as { id: string; rate_per_unit: number };
-
-      // No tariff active for the reading date; use the most recent tariff as a last resort.
-      const { data: latestTariff } = await admin
-        .from("water_tariffs")
-        .select("id, rate_per_unit")
-        .eq("source_id", sourceId)
-        .order("effective_from", { ascending: false })
-        .limit(1);
-      return (latestTariff ?? [])[0] as { id: string; rate_per_unit: number } | null;
+    // Web guardProperty: tenants, clients, residents and vendors are refused (saas_one backend/lib/auth/callerAccess.ts).
+    if (!(await isInternalPropertyMember(auth.user.id, propertyId))) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
     for (const reading of readings) {
-      if (!reading.source_id || !reading.reading_date || reading.quantity === undefined) {
+      if (!reading?.source_id || !reading?.reading_date) {
         return NextResponse.json({ error: "Missing reading fields" }, { status: 400 });
       }
-
-      const quantity = Number(reading.quantity);
-
-      // Lookup active tariff for this source/date
-      const tariff = await resolveTariff(reading.source_id, reading.reading_date);
-      const tariffRate = tariff?.rate_per_unit ?? 0;
-      const tariffId = tariff?.id ?? null;
-      const computedCost = quantity * tariffRate;
-
-      const { data: existing } = await admin
-        .from("water_readings")
-        .select("id")
-        .eq("source_id", reading.source_id)
-        .eq("reading_date", reading.reading_date)
-        .maybeSingle();
-
-      const payload = {
-        source_id: reading.source_id,
-        reading_date: reading.reading_date,
-        quantity,
-        tariff_id: tariffId,
-        tariff_rate_used: tariffRate,
-        computed_cost: computedCost,
-        updated_by: auth.user.id,
-        created_by: auth.user.id,
-      };
-
-      let result;
-      if (existing?.id) {
-        const { data, error } = await admin
-          .from("water_readings")
-          .update(payload)
-          .eq("id", existing.id)
-          .select("*")
-          .single();
-        if (error) {
-          console.error("[saas-mobile-server] water readings POST update error:", error);
-          return NextResponse.json({ error: "Failed to update water reading" }, { status: 500 });
-        }
-        result = data;
-      } else {
-        const { data, error } = await admin
-          .from("water_readings")
-          .insert(payload)
-          .select("*")
-          .single();
-        if (error) {
-          console.error("[saas-mobile-server] water readings POST insert error:", error);
-          return NextResponse.json({ error: "Failed to create water reading" }, { status: 500 });
-        }
-        result = data;
-      }
-
-      savedReadings.push(result);
     }
 
-    return NextResponse.json({ success: true, readings: savedReadings }, { status: 201 });
+    const admin = createAdminClient();
+
+    // Every source in the batch must belong to this property.
+    const sourceIds = Array.from(new Set(readings.map((r: any) => String(r.source_id))));
+    const { data: ownedSources, error: ownedError } = await admin
+      .from("water_sources")
+      .select("id")
+      .eq("property_id", propertyId)
+      .in("id", sourceIds);
+    if (ownedError) {
+      console.error("[saas-mobile-server] water readings POST source check error:", ownedError);
+      return NextResponse.json({ error: ownedError.message }, { status: 500 });
+    }
+    if ((ownedSources ?? []).length !== sourceIds.length) {
+      return NextResponse.json({ error: "Source does not belong to this property" }, { status: 403 });
+    }
+
+    // Same as the web app: the tariff effective on the reading date
+    // (latest effective_from <= reading_date). If none is effective yet the
+    // reading is stored with rate 0, cost 0 and no tariff — never a future tariff.
+    const nowIso = new Date().toISOString();
+    const payloads = await Promise.all(
+      readings.map(async (reading: any) => {
+        const { data: tariffData, error: tariffError } = await admin
+          .from("water_tariffs")
+          .select("id, rate_per_unit")
+          .eq("source_id", reading.source_id)
+          .lte("effective_from", reading.reading_date)
+          .order("effective_from", { ascending: false })
+          .limit(1);
+        if (tariffError) throw tariffError;
+
+        const tariff = (tariffData ?? [])[0] as { id: string; rate_per_unit: number } | undefined;
+        const tariffRate = Number(tariff?.rate_per_unit) || 0;
+        const quantity = Number(reading.quantity) || 0;
+
+        return {
+          source_id: reading.source_id,
+          reading_date: reading.reading_date,
+          quantity,
+          tariff_id: tariff?.id ?? null,
+          tariff_rate_used: tariffRate,
+          computed_cost: quantity * tariffRate,
+          created_by: auth.user!.id,
+          updated_by: auth.user!.id,
+          updated_at: nowIso,
+        };
+      })
+    );
+
+    // One upsert for the whole batch, keyed on the (source_id, reading_date) unique constraint.
+    const { data: savedReadings, error: upsertError } = await admin
+      .from("water_readings")
+      .upsert(payloads, { onConflict: "source_id,reading_date" })
+      .select("*");
+
+    if (upsertError) {
+      console.error("[saas-mobile-server] water readings POST upsert error:", upsertError);
+      return NextResponse.json({ error: "Failed to save water readings" }, { status: 500 });
+    }
+
+    await invalidateWaterAnalytics(propertyId);
+
+    return NextResponse.json({ success: true, readings: savedReadings ?? [] }, { status: 201 });
   } catch (error) {
     console.error("[saas-mobile-server] water readings POST error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

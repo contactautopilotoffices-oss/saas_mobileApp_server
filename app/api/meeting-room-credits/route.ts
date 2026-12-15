@@ -93,6 +93,11 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
+    const hours = monthlyHours != null ? parseFloat(monthlyHours) : 0;
+    if (isNaN(hours) || hours < 0) {
+      return NextResponse.json({ error: "Invalid monthlyHours value" }, { status: 400 });
+    }
+
     const admin = createAdminClient();
     const { data: property, error: propertyError } = await admin
       .from("properties")

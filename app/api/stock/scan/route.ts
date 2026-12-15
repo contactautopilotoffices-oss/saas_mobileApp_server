@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { isLiveStockItem, OLD_ITEM_LOCKED_MESSAGE } from "../_lib/stockSource";
 
 /**
  * POST /api/stock/scan
@@ -60,6 +61,12 @@ export async function POST(request: NextRequest) {
 
     if (itemError || !item) {
       return NextResponse.json({ error: "Item not found" }, { status: 404 });
+    }
+
+    // Items on the list the property no longer uses are frozen (web scan 409 OLD_ITEM_LOCKED).
+    // The DB guard trigger skips service-role writes, so this route must enforce it.
+    if (!(await isLiveStockItem(propertyId, item))) {
+      return NextResponse.json({ error: OLD_ITEM_LOCKED_MESSAGE }, { status: 409 });
     }
 
     // Calculate new quantity

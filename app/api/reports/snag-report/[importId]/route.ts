@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { getOrganizationRole, getPropertyOrganizationId, getPropertyRole, getUserProfile } from "@/lib/authorization";
 
 export async function GET(
   request: NextRequest,
@@ -170,8 +171,18 @@ export async function DELETE(
       return NextResponse.json({ error: "Import not found" }, { status: 404 });
     }
 
-    const access = await getPropertyAccess(auth.user.id, importRecord.property_id);
-    if (!access.authorized) {
+    // Deleting removes the import and all its tickets: limit it to the roles web's
+    // snag_imports write policy allows (property_admin, org super/master admin)
+    const profile = await getUserProfile(auth.user.id);
+    const propertyRole = (await getPropertyRole(auth.user.id, importRecord.property_id))?.toLowerCase();
+    const orgId = await getPropertyOrganizationId(importRecord.property_id);
+    const orgRole = orgId ? (await getOrganizationRole(auth.user.id, orgId))?.toLowerCase() : null;
+    const canDelete =
+      profile?.is_master_admin === true ||
+      propertyRole === "property_admin" ||
+      orgRole === "org_super_admin" ||
+      orgRole === "master_admin";
+    if (!canDelete) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 

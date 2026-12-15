@@ -41,15 +41,10 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
-    // Check ticket is pending validation
-    if (ticket.status !== "pending_validation") {
-      return NextResponse.json({
-        error: "Ticket is not pending validation"
-      }, { status: 400 });
-    }
-
-    // Verify user is a tenant (client) in this property
-    const { data: membership, error: memberError } = await admin
+    // Only a property-level TENANT may validate, and only while pending_validation.
+    // Matches saas_one app/api/tickets/[id]/route.ts:439-458 (action 'validate'):
+    // role check first, then status check, same error messages.
+    const { data: membership } = await admin
       .from("property_memberships")
       .select("role")
       .eq("property_id", ticket.property_id)
@@ -57,17 +52,16 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       .eq("is_active", true)
       .maybeSingle();
 
-    if (memberError || !membership) {
-      return NextResponse.json({
-        error: "You are not a member of this property"
-      }, { status: 403 });
-    }
-
-    const userRole = membership.role?.toUpperCase();
-    if (userRole !== "TENANT" && userRole !== "CLIENT") {
+    if (!membership || membership.role?.toUpperCase() !== "TENANT") {
       return NextResponse.json({
         error: "Only tenants can validate tickets"
       }, { status: 403 });
+    }
+
+    if (ticket.status !== "pending_validation") {
+      return NextResponse.json({
+        error: "Ticket is not pending validation"
+      }, { status: 400 });
     }
 
     const body = await request.json();
@@ -113,7 +107,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     // Log activity
     await admin.from("ticket_activity_log").insert({
       ticket_id: ticketId,
-      performed_by: auth.user.id,
+      user_id: auth.user.id,
       action: approved ? "validated_approved" : "validated_rejected",
       old_value: "pending_validation",
       new_value: approved ? "resolved" : (validation_note || "rejected by client"),
@@ -123,14 +117,14 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (approved) {
       const { data: resolveActivity } = await admin
         .from("ticket_activity_log")
-        .select("performed_by")
+        .select("user_id")
         .eq("ticket_id", ticketId)
         .in("action", ["pending_validation", "completed"])
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle();
 
-      const resolverId = resolveActivity?.performed_by || ticket.assigned_to;
+      const resolverId = resolveActivity?.user_id || ticket.assigned_to;
       if (resolverId) {
         await recordTicketResolution(
           admin,
@@ -141,7 +135,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       }
     }
 
-    // Web app backend handles push notifications, so we do not send them here to avoid duplicates.
+    // Ticket push/in-app now come from the DB outbox (web b762d246; Settings -> Notifications -> Tickets matrix), not from this route.
 
 
     return NextResponse.json({

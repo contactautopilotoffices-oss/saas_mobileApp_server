@@ -20,11 +20,24 @@ export async function GET(request: NextRequest) {
     }
 
     const admin = createAdminClient();
-    const { data: contracts, error } = await admin
+    // Same shape as web GET /api/amc/contracts: contracts with their amc_documents.
+    let { data: contracts, error } = await admin
       .from("amc_contracts")
-      .select("*")
+      .select("*, amc_documents(id, doc_type, file_url, file_name, uploaded_at)")
       .eq("property_id", propertyId)
       .order("contract_end_date", { ascending: true });
+
+    if (error) {
+      // Keep the contracts list working if the documents relation is unavailable.
+      console.warn("[saas-mobile-server] ppm contracts: amc_documents embed failed, retrying without:", error.message);
+      const fallback = await admin
+        .from("amc_contracts")
+        .select("*")
+        .eq("property_id", propertyId)
+        .order("contract_end_date", { ascending: true });
+      contracts = (fallback.data || []).map((c: any) => ({ ...c, amc_documents: [] }));
+      error = fallback.error;
+    }
 
     if (error) {
       console.error("[saas-mobile-server] ppm contracts GET error:", error);

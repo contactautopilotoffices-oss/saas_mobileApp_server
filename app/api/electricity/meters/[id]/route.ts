@@ -27,10 +27,21 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
     const hasAccess = await canManageProperty(auth.user.id, meter.property_id);
     if (!hasAccess) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
+    // Allow-list like web electricity-meters PUT (name, meter_number, meter_type)
+    const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (body?.name !== undefined) {
+      const name = String(body.name ?? "").trim();
+      if (!name) return NextResponse.json({ error: "Meter name is required" }, { status: 400 });
+      updates.name = name;
+    }
+    if (body?.meter_number !== undefined) updates.meter_number = body.meter_number || null;
+    if (body?.meter_type !== undefined && body.meter_type) updates.meter_type = body.meter_type;
+
     const { data, error } = await admin
       .from("electricity_meters")
-      .update(body)
+      .update(updates)
       .eq("id", meterId)
+      .eq("property_id", meter.property_id)
       .select()
       .single();
 

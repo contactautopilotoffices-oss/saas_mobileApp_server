@@ -1,6 +1,10 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { scoreUnscoredItemsForCompletion } from "@/lib/sop/scorePhoto";
+
+// Background AI scoring on submit runs after the response (see after() below)
+export const maxDuration = 60;
 
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -41,7 +45,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         .from("sop_completions")
         .update(updatePayload)
         .eq("id", id)
-        .select("*, user:users(id, full_name)")
+        .select("*, user:users!completed_by(id, full_name)")
         .single();
       if (error) return NextResponse.json({ error: "Failed to update checklist completion" }, { status: 500 });
       completionData = data;
@@ -53,11 +57,22 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (body.item.is_checked !== undefined) itemUpdate.is_checked = body.item.is_checked;
       if (body.item.comment !== undefined) itemUpdate.comment = body.item.comment;
       if (body.item.value !== undefined) itemUpdate.value = body.item.value;
-      if (body.item.photo_url !== undefined) itemUpdate.photo_url = body.item.photo_url;
+      // Same rules as web completion PATCH: photos[] is the source of truth and photo_url follows
+      // its first entry, so a photo changed on mobile shows on web too
+      const photos = body.item.photos;
+      if (photos !== undefined) itemUpdate.photos = photos;
+      if (body.item.photo_url !== undefined) {
+        itemUpdate.photo_url = body.item.photo_url;
+      } else if (Array.isArray(photos)) {
+        itemUpdate.photo_url = photos.length > 0 ? (typeof photos[0] === "string" ? photos[0] : photos[0]?.url || null) : null;
+      }
       if (body.item.video_url !== undefined) itemUpdate.video_url = body.item.video_url;
+      if (body.item.parameter_values !== undefined) itemUpdate.parameter_values = body.item.parameter_values;
       if (body.item.checked_at !== undefined) itemUpdate.checked_at = body.item.checked_at;
-      if (body.item.checked_by !== undefined) itemUpdate.checked_by = body.item.checked_by;
-      if (body.item.admin_rating !== undefined) itemUpdate.admin_rating = body.item.admin_rating;
+      if (body.item.is_checked) {
+        if (!itemUpdate.checked_at) itemUpdate.checked_at = new Date().toISOString();
+        itemUpdate.checked_by = auth.user.id;
+      }
 
       if (Object.keys(itemUpdate).length > 0) {
         let itemQuery = admin.from("sop_completion_items").update(itemUpdate);
@@ -70,9 +85,24 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         }
         const { error: itemError } = await itemQuery.eq("completion_id", id);
         if (itemError) {
+          // Web returns 500 here too; never report success when the step was not saved.
           console.error("[saas-mobile-server] completion item update error:", itemError);
+          return NextResponse.json(
+            { error: "Failed to save this checklist step. Please try again." },
+            { status: 500 }
+          );
         }
       }
+    }
+
+    // AI scoring for photo steps that have no score yet, once the run is submitted. Web tries this
+    // by calling its own score-photo URL without auth (always 401); here the scoring core is called
+    // directly after the response is sent, so the submit never waits. scoreUnscoredItemsForCompletion
+    // checks the property's settings like web (advanced mode or ai_scoring_enabled, else nothing runs)
+    // and never throws.
+    if (updatePayload.status === "completed") {
+      const propertyIdForScoring = existing.property_id;
+      after(() => scoreUnscoredItemsForCompletion(id, propertyIdForScoring));
     }
 
     return NextResponse.json({ success: true, completion: completionData });

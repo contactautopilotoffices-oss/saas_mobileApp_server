@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
-import { canManageProperty } from "@/lib/authorization";
+import { isInternalPropertyMember } from "@/lib/authorization";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { invalidateWaterAnalytics } from "../_shared";
 
 export async function GET(request: NextRequest) {
   try {
@@ -19,6 +20,10 @@ export async function GET(request: NextRequest) {
 
     const access = await getPropertyAccess(auth.user.id, propertyId);
     if (!access.authorized) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    // Web guardProperty: tenants, clients, residents and vendors are refused (saas_one backend/lib/auth/callerAccess.ts).
+    if (!(await isInternalPropertyMember(auth.user.id, propertyId))) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
@@ -59,7 +64,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Missing name or source_type" }, { status: 400 });
     }
 
-    const hasAccess = await canManageProperty(auth.user.id, propertyId);
+    // Web: any active property member may configure water sources.
+    const hasAccess = await isInternalPropertyMember(auth.user.id, propertyId);
     if (!hasAccess) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
@@ -82,6 +88,8 @@ export async function POST(request: NextRequest) {
       console.error("[saas-mobile-server] water sources POST error:", error);
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
+
+    await invalidateWaterAnalytics(propertyId);
 
     return NextResponse.json({ success: true, source: data }, { status: 201 });
   } catch (error) {

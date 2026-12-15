@@ -27,13 +27,10 @@ export async function GET(request: NextRequest) {
         *,
         members:company_members(
           user_id,
+          role,
           user:users(id, full_name, email, user_photo_url)
         ),
-        credits:meeting_room_credits(
-          id,
-          monthly_hours,
-          remaining_hours
-        )
+        credits:meeting_room_credits(*)
       `)
       .eq("property_id", propertyId);
 
@@ -59,7 +56,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { property_id, organization_id, name, logo_url } = body;
 
-    if (!property_id || !organization_id || !name) {
+    if (!property_id || !name) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
 
@@ -69,11 +66,25 @@ export async function POST(request: NextRequest) {
     }
 
     const admin = createAdminClient();
+
+    // The company always belongs to the property's organization; a client-sent org id is only checked, never trusted.
+    const { data: property, error: propertyError } = await admin
+      .from("properties")
+      .select("organization_id")
+      .eq("id", property_id)
+      .maybeSingle();
+    if (propertyError || !property?.organization_id) {
+      return NextResponse.json({ error: "Property not found" }, { status: 404 });
+    }
+    if (organization_id && organization_id !== property.organization_id) {
+      return NextResponse.json({ error: "Property does not belong to this organization" }, { status: 400 });
+    }
+
     const { data, error } = await admin
       .from("companies")
       .insert({
         property_id,
-        organization_id,
+        organization_id: property.organization_id,
         name,
         logo_url,
         updated_at: new Date().toISOString()

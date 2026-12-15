@@ -23,12 +23,17 @@ export async function PATCH(
       .from('notifications')
       .update({ is_read: true })
       .eq('id', id)
+      // Own notifications only (web relies on RLS for the same rule).
+      .eq('user_id', auth.user.id)
       .select()
-      .single();
+      .maybeSingle();
 
     if (error) {
       console.error('[Notifications] Mark read error:', error);
       return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+    if (!data) {
+      return NextResponse.json({ error: 'Notification not found' }, { status: 404 });
     }
 
     return NextResponse.json({ success: true, notification: data });

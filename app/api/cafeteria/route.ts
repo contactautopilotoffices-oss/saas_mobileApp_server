@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { istToday, resolveVendorScope } from "./_shared";
 
 export async function GET(request: NextRequest) {
   try {
@@ -23,15 +24,20 @@ export async function GET(request: NextRequest) {
 
     const admin = createAdminClient();
 
-    // ── 1. Food vendors for this property ─────────────────────────────────────
-    // Vendors may be flagged via role, service_type, or category column
-    const { data: vendors, error: vendorsError } = await admin
+    // ── 1. Vendors for this property ──────────────────────────────────────────
+    // Only real vendors columns (database.types.ts); the table has no owner_name /
+    // service_type / monthly_rent / contract_* / role / category columns. Every
+    // vendor of the property is a cafeteria vendor; web lists all statuses.
+    const allowedVendorIds = await resolveVendorScope(admin, access.role, auth.user.id, propertyId);
+
+    let vendorsQuery = admin
       .from("vendors")
-      .select("id, property_id, shop_name, owner_name, email, phone, service_type, commission_rate, monthly_rent, status, contract_start_date, contract_end_date, created_at")
-      .eq("property_id", propertyId)
-      .eq("status", "active")
-      .or("role.eq.food_vendor,service_type.eq.food_vendor,category.eq.food_vendor")
-      .order("created_at", { ascending: false });
+      .select("id, property_id, organization_id, shop_name, vendor_name, user_id, commission_rate, status, created_at")
+      .eq("property_id", propertyId);
+    if (allowedVendorIds) {
+      vendorsQuery = vendorsQuery.in("id", allowedVendorIds.length > 0 ? allowedVendorIds : ["00000000-0000-0000-0000-000000000000"]);
+    }
+    const { data: vendors, error: vendorsError } = await vendorsQuery.order("shop_name", { ascending: true });
 
     if (vendorsError) {
       console.error("[saas-mobile-server] cafeteria GET vendors error:", vendorsError);
@@ -41,7 +47,7 @@ export async function GET(request: NextRequest) {
     const foodVendors = (vendors ?? []) as any[];
 
     // ── 2. Active commission cycles + today's revenue ─────────────────────────
-    const today = new Date().toISOString().split("T")[0];
+    const today = istToday();
     const vendorIds = foodVendors.map((v) => v.id);
 
     let cycles: any[] = [];
@@ -94,7 +100,7 @@ export async function GET(request: NextRequest) {
 
     const { data: recentTickets, error: ticketsError } = await admin
       .from("tickets")
-      .select("id, title, status, priority, category, subcategory, created_at, updated_at, ticket_number, raised_by, assigned_to, description")
+      .select("id, title, status, priority, category, created_at, updated_at, ticket_number, raised_by, assigned_to, description")
       .eq("property_id", propertyId)
       .eq("category", "cafeteria")
       .gte("created_at", sevenDaysAgoStr)
@@ -110,7 +116,7 @@ export async function GET(request: NextRequest) {
       (sum, v) => sum + (v.today_revenue || 0),
       0
     );
-    const activeVendors = enrichedVendors.length;
+    const activeVendors = enrichedVendors.filter((v) => v.status === "active").length;
     const openTickets = (recentTickets ?? []).filter(
       (t) => t.status === "open" || t.status === "in_progress" || t.status === "assigned"
     ).length;
@@ -120,6 +126,7 @@ export async function GET(request: NextRequest) {
       vendors: enrichedVendors,
       todayRevenue,
       activeVendors,
+      totalVendors: enrichedVendors.length,
       openTickets,
       recentTickets: recentTickets ?? [],
     });

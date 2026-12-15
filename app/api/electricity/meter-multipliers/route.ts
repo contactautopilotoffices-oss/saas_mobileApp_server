@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getAuthenticatedUser } from "@/lib/auth";
-import { canManageProperty } from "@/lib/authorization";
+import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { canWritePropertyMemberData } from "@/lib/authorization";
+import { addDaysYmd, applyMultiplierToReadings, normaliseMultiplierInput } from "../_lib/facility";
+
+/**
+ * Meter multipliers (time-versioned CT/PT ratios).
+ * Mirrors saas_one /api/properties/[propertyId]/meter-multipliers:
+ * reads for any property member, writes for any property member
+ * ("Multiplier editing open to all roles").
+ */
 
 export async function GET(request: NextRequest) {
   try {
@@ -10,16 +18,45 @@ export async function GET(request: NextRequest) {
       return auth.response ?? NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
     const meterId = request.nextUrl.searchParams.get("meterId");
-    if (!meterId) return NextResponse.json({ error: "Missing meterId" }, { status: 400 });
+    const propertyIdParam = request.nextUrl.searchParams.get("propertyId");
+    if (!meterId && !propertyIdParam) {
+      return NextResponse.json({ error: "Missing meterId or propertyId" }, { status: 400 });
+    }
 
     const admin = createAdminClient();
-    
-    // Check access via meter's property
-    const { data: meter } = await admin.from("electricity_meters").select("property_id").eq("id", meterId).single();
-    if (!meter) return NextResponse.json({ error: "Meter not found" }, { status: 404 });
-    if (!(await canManageProperty(auth.user.id, meter.property_id))) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    const { data, error } = await admin.from("meter_multipliers").select("*").eq("meter_id", meterId).order("effective_from", { ascending: false });
+    if (meterId) {
+      const { data: meter } = await admin.from("electricity_meters").select("property_id").eq("id", meterId).maybeSingle();
+      if (!meter) return NextResponse.json({ error: "Meter not found" }, { status: 404 });
+      if (propertyIdParam && propertyIdParam !== meter.property_id) {
+        return NextResponse.json({ error: "Meter not found" }, { status: 404 });
+      }
+      const access = await getPropertyAccess(auth.user.id, meter.property_id);
+      if (!access.authorized) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+
+      const { data, error } = await admin
+        .from("meter_multipliers")
+        .select("*")
+        .eq("meter_id", meterId)
+        .order("effective_from", { ascending: false });
+      if (error) return NextResponse.json({ error: "Failed to fetch meter multipliers" }, { status: 500 });
+      return NextResponse.json({ data: data ?? [] });
+    }
+
+    // All multipliers for every meter of the property
+    const propertyId = propertyIdParam as string;
+    const access = await getPropertyAccess(auth.user.id, propertyId);
+    if (!access.authorized) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+
+    const { data: meters } = await admin.from("electricity_meters").select("id").eq("property_id", propertyId);
+    const meterIds = (meters ?? []).map((m: { id: string }) => m.id);
+    if (meterIds.length === 0) return NextResponse.json({ data: [] });
+
+    const { data, error } = await admin
+      .from("meter_multipliers")
+      .select("*")
+      .in("meter_id", meterIds)
+      .order("effective_from", { ascending: false });
     if (error) return NextResponse.json({ error: "Failed to fetch meter multipliers" }, { status: 500 });
     return NextResponse.json({ data: data ?? [] });
   } catch (error) {
@@ -35,97 +72,115 @@ export async function POST(request: NextRequest) {
       return auth.response ?? NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
     const body = await request.json();
-    const meterId = body.meterId || body.meter_id;
-    if (!meterId || !body.effective_from) return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
+    const meterId = body?.meter_id || body?.meterId;
+    if (!meterId || !body?.effective_from) {
+      return NextResponse.json({ error: "meter_id and effective_from are required" }, { status: 400 });
+    }
 
     const admin = createAdminClient();
 
-    // Check access
-    const { data: meter } = await admin.from("electricity_meters").select("property_id").eq("id", meterId).single();
+    const { data: meter } = await admin.from("electricity_meters").select("id, property_id").eq("id", meterId).maybeSingle();
     if (!meter) return NextResponse.json({ error: "Meter not found" }, { status: 404 });
-    if (!(await canManageProperty(auth.user.id, meter.property_id))) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    const requestedProperty = body.property_id || body.propertyId;
+    if (requestedProperty && requestedProperty !== meter.property_id) {
+      return NextResponse.json({ error: "Meter not found in this property" }, { status: 404 });
+    }
+    const propertyId: string = meter.property_id;
+    if (!(await canWritePropertyMemberData(auth.user.id, propertyId))) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
 
+    // Web defaults: CT 200/5, PT 11000/110, constant 1
+    const m = normaliseMultiplierInput(body);
     const effectiveFrom = String(body.effective_from);
-    const dayBefore = new Date(effectiveFrom);
-    dayBefore.setDate(dayBefore.getDate() - 1);
-    const dayBeforeStr = dayBefore.toISOString().split("T")[0];
+    const effectiveTo: string | null = body.effective_to || null;
+    const updateExistingId: string | undefined = body.updateExistingId || undefined;
+    const retro = !!body.retroactivelyUpdate;
 
-    await admin
+    // ── Edit a specific version in place ────────────────────────────────────
+    if (updateExistingId) {
+      const { data, error } = await admin
+        .from("meter_multipliers")
+        .update({
+          ct_ratio_primary: m.ct_ratio_primary,
+          ct_ratio_secondary: m.ct_ratio_secondary,
+          pt_ratio_primary: m.pt_ratio_primary,
+          pt_ratio_secondary: m.pt_ratio_secondary,
+          meter_constant: m.meter_constant,
+          reason: body.reason || null,
+        })
+        .eq("id", updateExistingId)
+        .eq("meter_id", meterId)
+        .select()
+        .maybeSingle();
+      if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+      if (!data) return NextResponse.json({ error: "Multiplier not found" }, { status: 404 });
+
+      if (retro) {
+        await applyMultiplierToReadings(admin, propertyId, meterId, effectiveFrom, m.multiplier_value, null);
+      }
+      await syncFacilityConstant(admin, meterId, m.multiplier_value);
+      return NextResponse.json({ success: true, data });
+    }
+
+    // ── New version: replace every overlapping version (web behaviour) ──────
+    const { data: allMultipliers, error: fetchError } = await admin
       .from("meter_multipliers")
-      .update({ effective_to: dayBeforeStr })
+      .select("*")
       .eq("meter_id", meterId)
-      .is("effective_to", null)
-      .lt("effective_from", effectiveFrom);
+      .order("effective_from", { ascending: true });
+    if (fetchError) return NextResponse.json({ error: fetchError.message }, { status: 500 });
+
+    const end = (d: string | null) => d || "9999-12-31";
+    const overlapping = (allMultipliers ?? []).filter(
+      (x: any) => effectiveFrom <= end(x.effective_to) && end(effectiveTo) >= x.effective_from,
+    );
+
+    if (overlapping.length > 0) {
+      const ids = overlapping.map((x: any) => x.id);
+      // Readings reference multipliers without ON DELETE; detach first so the delete cannot fail.
+      await admin.from("electricity_readings").update({ multiplier_id: null }).in("multiplier_id", ids);
+      const { error: delError } = await admin.from("meter_multipliers").delete().in("id", ids);
+      if (delError) return NextResponse.json({ error: delError.message }, { status: 500 });
+    }
+
+    let newEffectiveTo = effectiveTo;
+    const following = (allMultipliers ?? []).find((x: any) => effectiveTo !== null && x.effective_from > effectiveTo);
+    if (following && newEffectiveTo && following.effective_from === addDaysYmd(newEffectiveTo, 1)) {
+      newEffectiveTo = following.effective_to;
+    }
 
     const { data, error } = await admin
       .from("meter_multipliers")
       .insert({
         meter_id: meterId,
-        ct_ratio_primary: body.ct_ratio_primary ?? null,
-        ct_ratio_secondary: body.ct_ratio_secondary ?? null,
-        pt_ratio_primary: body.pt_ratio_primary ?? null,
-        pt_ratio_secondary: body.pt_ratio_secondary ?? null,
-        meter_constant: body.meter_constant ?? 1,
+        ct_ratio_primary: m.ct_ratio_primary,
+        ct_ratio_secondary: m.ct_ratio_secondary,
+        pt_ratio_primary: m.pt_ratio_primary,
+        pt_ratio_secondary: m.pt_ratio_secondary,
+        meter_constant: m.meter_constant,
         effective_from: effectiveFrom,
-        reason: body.reason ?? null,
+        effective_to: newEffectiveTo,
+        reason: body.reason || null,
         created_by: auth.user.id,
       })
       .select("*")
       .single();
-      
-    if (error) return NextResponse.json({ error: "Failed to create multiplier" }, { status: 500 });
+    if (error) return NextResponse.json({ error: error.message || "Failed to create multiplier" }, { status: 500 });
 
-    const ct_ratio_primary = body.ct_ratio_primary !== null && body.ct_ratio_primary !== undefined ? Number(body.ct_ratio_primary) : null;
-    const ct_ratio_secondary = body.ct_ratio_secondary !== null && body.ct_ratio_secondary !== undefined ? Number(body.ct_ratio_secondary) : null;
-    const pt_ratio_primary = body.pt_ratio_primary !== null && body.pt_ratio_primary !== undefined ? Number(body.pt_ratio_primary) : null;
-    const pt_ratio_secondary = body.pt_ratio_secondary !== null && body.pt_ratio_secondary !== undefined ? Number(body.pt_ratio_secondary) : null;
-    const meter_constant = body.meter_constant !== null && body.meter_constant !== undefined ? Number(body.meter_constant) : 1;
-
-    const computedMultiplierValue = (ct_ratio_primary || 1) / (ct_ratio_secondary || 1) * (pt_ratio_primary || 1) / (pt_ratio_secondary || 1) * meter_constant;
-
-    // Retroactive recalculation
-    const { data: readingsToUpdate } = await admin
-      .from("electricity_readings")
-      .select("*")
-      .eq("meter_id", meterId)
-      .gte("reading_date", effectiveFrom);
-
-    if (readingsToUpdate && readingsToUpdate.length > 0) {
-      for (const reading of readingsToUpdate) {
-        const rawUnits = Number(reading.closing_reading) - Number(reading.opening_reading);
-        const finalUnits = rawUnits * computedMultiplierValue;
-        
-        const { data: tariffData } = await admin.rpc("get_active_grid_tariff", { p_property_id: meter.property_id, p_date: reading.reading_date });
-        const tariffRate = (tariffData as any)?.[0]?.rate_per_unit ?? 0;
-        const computedCost = finalUnits * tariffRate;
-
-        await admin.from("electricity_readings").update({
-          multiplier_id: data.id,
-          multiplier_value_used: computedMultiplierValue,
-          final_units: finalUnits,
-          computed_cost: computedCost
-        }).eq("id", reading.id);
-
-        await admin.from("facility_meter_readings").update({
-          consumption: finalUnits,
-          meter_constant_used: computedMultiplierValue
-        }).eq("meter_id", meterId).eq("reading_date", reading.reading_date);
-      }
+    if (retro) {
+      await applyMultiplierToReadings(admin, propertyId, meterId, effectiveFrom, m.multiplier_value, data.id);
     }
-
-    // Sync the new computed multiplier to the facility_meters table for the spreadsheet view
-    const { error: syncError } = await admin
-      .from("facility_meters")
-      .update({ meter_constant: computedMultiplierValue })
-      .eq("id", meterId);
-    
-    if (syncError) {
-      console.warn("[saas-mobile-server] Could not sync facility_meters:", syncError);
-    }
+    await syncFacilityConstant(admin, meterId, m.multiplier_value);
 
     return NextResponse.json({ success: true, data }, { status: 201 });
   } catch (error) {
     console.error("[saas-mobile-server] meter_multipliers POST error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
+}
+
+async function syncFacilityConstant(admin: ReturnType<typeof createAdminClient>, meterId: string, value: number) {
+  const { error } = await admin.from("facility_meters").update({ meter_constant: value }).eq("id", meterId);
+  if (error) console.warn("[saas-mobile-server] Could not sync facility_meters:", error);
 }

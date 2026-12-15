@@ -2,7 +2,7 @@
  * POST /api/notifications/read-all
  * Mark all notifications as read for user
  *
- * Body: { userId: string, propertyId?: string }
+ * Body: { userId: string (must be the caller), propertyId?: string }
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -21,6 +21,10 @@ export async function POST(request: NextRequest) {
 
     if (!userId) {
       return NextResponse.json({ error: 'userId is required' }, { status: 400 });
+    }
+    // Own notifications only (web relies on RLS for the same rule).
+    if (userId !== auth.user.id) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
     let query = createAdminClient()

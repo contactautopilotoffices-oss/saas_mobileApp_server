@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { getAuthenticatedUser } from "@/lib/auth";
+import { checkPpmWriteAccess } from "../_lib/ppmShared";
 
 export async function POST(request: NextRequest) {
   try {
@@ -18,14 +19,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
 
-    const access = await getPropertyAccess(auth.user.id, propertyId);
-    if (!access.authorized) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    const denied = await checkPpmWriteAccess(auth.user.id, propertyId);
+    if (denied) return denied;
 
     const admin = createAdminClient();
     
     const { data: schedule, error: fetchError } = await admin
       .from("ppm_schedules")
-      .select("attachments")
+      .select("attachments, completion_photos")
       .eq("id", scheduleId)
       .eq("property_id", propertyId)
       .single();
@@ -64,7 +65,12 @@ export async function POST(request: NextRequest) {
 
     const { error: updateError } = await admin
       .from("ppm_schedules")
-      .update({ attachments: newAttachments, updated_at: new Date().toISOString() })
+      .update({
+        attachments: newAttachments,
+        // keep the legacy column in sync, as web does
+        completion_photos: [...(schedule.completion_photos || []), publicUrl],
+        updated_at: new Date().toISOString(),
+      })
       .eq("id", scheduleId);
 
     if (updateError) {
@@ -92,14 +98,14 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
 
-    const access = await getPropertyAccess(auth.user.id, propertyId);
-    if (!access.authorized) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    const denied = await checkPpmWriteAccess(auth.user.id, propertyId);
+    if (denied) return denied;
 
     const admin = createAdminClient();
     
     const { data: schedule, error: fetchError } = await admin
       .from("ppm_schedules")
-      .select("attachments")
+      .select("attachments, completion_photos")
       .eq("id", scheduleId)
       .eq("property_id", propertyId)
       .single();
@@ -119,7 +125,11 @@ export async function DELETE(request: NextRequest) {
 
     const { error: updateError } = await admin
       .from("ppm_schedules")
-      .update({ attachments: newAttachments, updated_at: new Date().toISOString() })
+      .update({
+        attachments: newAttachments,
+        completion_photos: (schedule.completion_photos || []).filter((p: string) => p !== url),
+        updated_at: new Date().toISOString(),
+      })
       .eq("id", scheduleId);
 
     if (updateError) {

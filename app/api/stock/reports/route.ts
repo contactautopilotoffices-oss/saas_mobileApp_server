@@ -1,6 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser, getPropertyAccess } from "@/lib/auth";
+import { getPropertyStockSource, liveItems, movementsForItems } from "../_lib/stockSource";
+
+/** IST (UTC+05:30) bounds of a business day, as ISO instants: [start, next day start). */
+function istDayBounds(reportDate: string): { start: string; end: string } | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(reportDate)) return null;
+  const start = new Date(`${reportDate}T00:00:00+05:30`);
+  if (Number.isNaN(start.getTime())) return null;
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return { start: start.toISOString(), end: end.toISOString() };
+}
 
 /**
  * GET /api/stock/reports?propertyId=xxx&startDate=xxx&endDate=xxx&limit=30
@@ -98,8 +108,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Property not found" }, { status: 404 });
     }
 
-    // Get all stock items for this property
-    const { data: items, error: itemsError } = await admin
+    const bounds = istDayBounds(String(reportDate));
+    if (!bounds) {
+      return NextResponse.json({ error: "reportDate must be YYYY-MM-DD" }, { status: 400 });
+    }
+
+    // Get all stock items for this property, on the list it currently uses (web reports POST)
+    const { data: allItems, error: itemsError } = await admin
       .from("stock_items")
       .select("*")
       .eq("property_id", propertyId);
@@ -108,17 +123,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: itemsError.message }, { status: 500 });
     }
 
-    // Get movements for the report date
-    const { data: movements, error: movError } = await admin
+    const source = await getPropertyStockSource(propertyId);
+    const items = liveItems(allItems || [], source);
+
+    // Movements for the report date. The business day is IST, not UTC.
+    const { data: allMovements, error: movError } = await admin
       .from("stock_movements")
       .select("*")
       .eq("property_id", propertyId)
-      .gte("created_at", `${reportDate}T00:00:00`)
-      .lt("created_at", `${reportDate}T23:59:59`);
+      .gte("created_at", bounds.start)
+      .lt("created_at", bounds.end);
 
     if (movError) {
       return NextResponse.json({ error: movError.message }, { status: 500 });
     }
+
+    const movements = movementsForItems(allMovements || [], new Set(items.map((i) => i.id as string)), source);
 
     // Calculate report data
     const totalItems = items?.length || 0;
