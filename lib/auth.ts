@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAnonClient } from "@/lib/supabase/client";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { verifySupabaseJwt, canVerifyLocally } from "@/lib/jwt";
 import { getCache, setCache, deleteCache } from "@/lib/cache";
 
 export interface AuthenticatedUser {
@@ -29,35 +28,12 @@ export async function getAuthenticatedUser(request: NextRequest): Promise<{
     };
   }
 
-  // Fast path: verify the JWT signature locally. This replaces a 100 to 300 ms
-  // HTTP round trip to Supabase Auth that previously ran on EVERY request to
-  // every route, before any cache lookup.
-  //
-  // On anything it cannot verify it falls THROUGH to the network check rather
-  // than rejecting. That matters: Supabase projects using asymmetric signing keys
-  // (ES256/RS256) issue tokens this HS256 path cannot validate, and a hard reject
-  // there would 401 every single request. Falling through means the worst case is
-  // the old behaviour (one extra round trip), never a lockout. Security is
-  // unchanged because a forged token fails both checks.
-  if (canVerifyLocally()) {
-    const claims = verifySupabaseJwt(token);
-    if (claims) {
-      return {
-        token,
-        user: {
-          id: claims.sub,
-          email: typeof claims.email === "string" ? claims.email : undefined
-        }
-      };
-    }
-  }
-
-  // Authoritative check: used when no JWT secret is configured, when the token is
-  // not HS256, or when local verification rejected it.
+  // A signed access token can outlive a deleted account. Verify the current
+  // identity before using any cached property or organization permissions.
   const supabase = createAnonClient(token);
   const { data, error } = await supabase.auth.getUser(token);
 
-  if (error || !data.user) {
+  if (error || !data.user || data.user.deleted_at) {
     return {
       token,
       user: null,
